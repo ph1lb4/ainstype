@@ -23,9 +23,9 @@ The pipeline flows: **hotkey → record → transcribe → dictionary replacemen
 
 ### Targets
 
-- `AinstypeCore` (library): everything between captured audio and the text to type, shared by the app and the eval tool. `Transcriber` (batch: gate, decode, filters, returns a `TranscriptOutcome`), `LiveSession` + `LiveTextAssembler` (live mode), `TranscriptionTuning` (`.baseline` = frozen 0.8 behaviour for comparison, `.improved` = what ships), `VoiceActivity` (frame energy gate, trailing-silence trim), `HallucinationFilter` (subtitle credits, sound annotations, weak polite closers), `PromptBuilder` (dictionary terms as Whisper prompt), plus `AudioRecorder`, `AudioGate`, `DictionaryManager`, `Logger`.
+- `AinstypeCore` (library): everything between captured audio and the text to type, shared by the app and the eval tool. `Transcriber` (batch: gate, decode, filters, returns a `TranscriptOutcome`), `LiveSession` + `LiveTextAssembler` (live mode), `TranscriptionTuning` (`.baseline` = frozen 0.8 behaviour for comparison, `.veto` = what ships: the 0.8 decode, output only dropped when Silero heard no speech and the text looks invented; `.improved` = older energy gate + trim + fallback cap, behind config), `SpeechDetector` (bundled Silero VAD v6 CoreML model, MIT, `Sources/AinstypeCore/Resources/silero-vad.mlmodelc`; `build_app.sh` copies it to Contents/Resources), `VoiceActivity` (frame energy gate, trailing-silence trim), `HallucinationFilter` (subtitle credits, sound annotations, weak polite closers), `PromptBuilder` (dictionary terms as Whisper prompt), plus `AudioRecorder`, `AudioGate`, `DictionaryManager`, `Logger`.
 - `AinstypeApp` (executable, product name used by `build_app.sh`): UI, hotkey, clipboard, model loading.
-- `AinstypeEval` (`ainstype-eval`): runs eval clips through the core in batch and simulated live mode, `record` for the user's own clips, `verify-baseline`. Data and per-clip results are gitignored (`Eval/data`, `Eval/results/raw`). `Eval/build_dataset.py` builds the public set (FLEURS, VoxPopuli, ESC-50, `say`, noise), `Eval/voicememos.py` plus `Eval/apple_transcribe.swift` build a private real-voice set from the user's Voice Memos (never commit anything from it but aggregates).
+- `AinstypeEval` (`ainstype-eval`): runs eval clips through the core in batch and simulated live mode (`Eval/gate.py` checks a variant against baseline per dataset), `record` for the user's own clips, `verify-baseline`. Data and per-clip results are gitignored (`Eval/data`, `Eval/results/raw`). `Eval/build_dataset.py` builds the public set (FLEURS, VoxPopuli, ESC-50, `say`, noise), `Eval/voicememos.py` plus `Eval/apple_transcribe.swift` build a private real-voice set from the user's Voice Memos (never commit anything from it but aggregates).
 
 ### Source files (`Sources/AinstypeApp/`, some now in `Sources/AinstypeCore/`)
 
@@ -48,7 +48,7 @@ The pipeline flows: **hotkey → record → transcribe → dictionary replacemen
 Config dir: `~/.config/ainstype/`.
 
 Files:
-- `config.toml` — User overrides (hotkey, language, `languages` (e.g. `["de", "en"]`: limits auto-detection), `recording.input_device`, `clipboard_hold_seconds`, `transcription.hallucination_filter` (default on; `false` restores the 0.8 transcription behaviour))
+- `config.toml` — User overrides (hotkey, language, `languages` (e.g. `["de", "en"]`: limits auto-detection), `recording.input_device`, `clipboard_hold_seconds`, `transcription.hallucination_filter` (default on; `false` restores the 0.8 transcription behaviour), `transcription.tuning` (`"veto"` default, `"improved"`, `"baseline"`))
 - `dictionary.toml` — Custom terms for Whisper biasing + spoken→written replacements
 - `model_state.json` — Cached WhisperKit model path and ANE specialization state
 

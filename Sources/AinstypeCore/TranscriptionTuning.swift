@@ -2,7 +2,10 @@ import Foundation
 
 /// Every knob that changes what text comes out of a recording. `.baseline`
 /// freezes the behaviour of ainstype 0.8 (peak gate, WhisperKit defaults) so
-/// the eval tool can always compare against it; `.improved` is what ships.
+/// the eval tool can always compare against it. `.veto` is what ships: the
+/// baseline decode with output only ever dropped, never changed.
+/// `.improved` (energy gate, trim, fallback cap, language pinning) cuts
+/// hallucination too but loses quiet speech; it stays behind config.
 public struct TranscriptionTuning: Codable, Sendable, Equatable {
     public enum Gate: String, Codable, Sendable {
         /// 0.8 behaviour: pass any buffer >= 0.3 s whose peak is >= 0.0075.
@@ -84,7 +87,7 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
     /// Frozen ainstype 0.8 behaviour. Do not change: it is the eval reference.
     public static let baseline = TranscriptionTuning(name: "baseline", gate: .peak)
 
-    /// What ships.
+    /// The earlier filtering (config `transcription.tuning = "improved"`).
     public static let improved: TranscriptionTuning = {
         var t = TranscriptionTuning(name: "improved", gate: .voiced)
         t.liveRegionGate = true
@@ -101,7 +104,7 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         return t
     }()
 
-    /// Baseline decode plus vetoes: output is baseline text or nothing.
+    /// What ships. Baseline decode plus vetoes: output is baseline text or nothing.
     public static let veto: TranscriptionTuning = {
         var t = TranscriptionTuning(name: "veto", gate: .peak)
         t.veto = true

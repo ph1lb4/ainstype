@@ -7,17 +7,18 @@
 Each dataset is NAME=FILE[,FILE...][:SPLIT] (SPLIT dev|test|all, default all).
 Only aggregates are printed. Criteria, all paired by clip:
 
-- lost clips: speech (or vm_review) clips where baseline typed something and
-  the candidate typed nothing. Must be 0.
+- lost clips: speech (or vm_review) clips where baseline typed words (not
+  just "*cough*") and the candidate typed nothing. None may come from a veto
+  (dropReason set), and in total no more than a second baseline run loses
+  against the first (fallback sampling noise).
 - false rejection (share of speech clips with no text) <= baseline.
 - short utterances kept == baseline.
 - hallucination on non-speech: lower, and significantly lower (exact sign
   test on discordant clips, p < 0.05) when baseline is above 10%.
 - WER/CER: per-clip worse/better counts, exact sign test must not show the
-  candidate significantly worse (p < 0.05). The bootstrap CI of the corpus
-  WER/CER delta is shown, with "ci>0.3" when its upper bound exceeds +0.3
-  pts; on these set sizes a second baseline run can exceed that too, so it
-  is read against the noise floor rather than gated on.
+  candidate significantly worse (p < 0.05), and the upper bound of the
+  bootstrap CI of the corpus WER and CER delta must stay within +0.3 pts or
+  within the noise floor (a second baseline run), whichever is wider.
 - latency: median of paired per-clip deltas (clips both decoded) <= +30 ms.
 
 With --repeat, the same numbers for a second baseline run show the run-to-run
@@ -36,6 +37,18 @@ import report  # noqa: E402
 SPEECH = report.SPEECH
 NONSPEECH = report.NONSPEECH
 REVIEW = {"vm_review"}
+VETO_REASONS = {"nospeech", "credit", "annotation", "polite", "rate", "fallback"}
+
+
+def is_non_word(text):
+    t = text.strip()
+    return bool(t) and (report_annotation(t) or any(c in t.lower() for c in ("untertitel", "amara.org", "subtitles by")))
+
+
+def report_annotation(text):
+    import re
+    stripped = re.sub(r"\*[^*]*\*|\[[^\]]*\]|\([^)]*\)|♪", "", text)
+    return stripped != text and not report.norm(stripped)
 
 
 def binom_two_sided(k, n):
@@ -47,11 +60,21 @@ def binom_two_sided(k, n):
     return min(1.0, 2 * p)
 
 
+def ci_ok(w, c, noise):
+    """Upper CI bounds of the WER and CER deltas within +0.3 pts, or within
+    what a second baseline run shows (the noise floor), whichever is wider."""
+    lim_w = lim_c = 0.003 + 1e-12
+    if noise:
+        lim_w = max(lim_w, noise["wer_delta"][2] + 1e-12)
+        lim_c = max(lim_c, noise["cer_delta"][2] + 1e-12)
+    return w[2] <= lim_w and c[2] <= lim_c
+
+
 def median(xs):
     return report.pct(xs, 0.5) if xs else float("nan")
 
 
-def evaluate(base, cand):
+def evaluate(base, cand, noise=None):
     b = {r["id"]: r for r in base}
     pairs = [(b[r["id"]], r) for r in cand if r["id"] in b]
     out = {"n": len(pairs)}
@@ -59,11 +82,17 @@ def evaluate(base, cand):
     rv = [p for p in pairs if p[0]["category"] in REVIEW]
     non = [p for p in pairs if p[0]["category"] in NONSPEECH]
 
-    lost = [p for p in sp + rv if not p[0]["empty"] and p[1]["empty"]]
+    # Baseline text that is only a sound annotation ("*cough*") or a credit
+    # has no words to lose; the review set has a few of those.
+    def words(r):
+        return not r["empty"] and not is_non_word(r["hypothesis"])
+    lost = [p for p in sp + rv if words(p[0]) and p[1]["empty"]]
     gained = [p for p in sp + rv if p[0]["empty"] and not p[1]["empty"]]
-    out["lost"] = dict(lost=len(lost), gained=len(gained), n=len(sp) + len(rv),
-                       review_lost=sum(1 for p in lost if p[0]["category"] in REVIEW), review_n=len(rv))
-    out["lost"]["pass"] = len(lost) == 0
+    vetoed = [p for p in lost if p[1].get("dropReason") in VETO_REASONS]
+    out["lost"] = dict(lost=len(lost), vetoed=len(vetoed), gained=len(gained), n=len(sp) + len(rv),
+                       review_lost=sum(1 for p in lost if p[0]["category"] in REVIEW), review_n=len(rv),
+                       noise=(noise or {}).get("lost", {}).get("lost"))
+    out["lost"]["pass"] = len(vetoed) == 0 and len(lost) <= max(0, out["lost"]["noise"] or 0)
     if sp:
         fb = sum(p[0]["empty"] for p in sp)
         fc = sum(p[1]["empty"] for p in sp)
@@ -98,8 +127,8 @@ def evaluate(base, cand):
         out[f"wer_{name}"] = dict(
             n=len(ps), wer_base=wb, wer_cand=wb + w[0], wer_delta=w, cer_base=cb, cer_cand=cb + c[0], cer_delta=c,
             worse=worse, better=better, p=pval,
-            ci_ok=w[2] <= 0.003 + 1e-12 and c[2] <= 0.003 + 1e-12,
-            **{"pass": not sig_worse},
+            ci_ok=ci_ok(w, c, (noise or {}).get(f"wer_{name}")),
+            **{"pass": not sig_worse and ci_ok(w, c, (noise or {}).get(f"wer_{name}"))},
         )
     lat = [(a["latencySeconds"], c["latencySeconds"]) for a, c in pairs if a["gatePassed"] and c["gatePassed"]]
     if lat:
@@ -125,7 +154,9 @@ def lines(name, mode, res, label):
     ok = lambda d: "pass" if d["pass"] else "FAIL"  # noqa: E731
     L = res["lost"]
     review = f", review set {L['review_lost']}/{L['review_n']}" if L["review_n"] else ""
-    yield f"| speech clips emptied | - | {L['lost']} of {L['n']} | gained {L['gained']}{review} | {ok(L)} |"
+    noise = f", noise floor {L['noise']}" if L["noise"] is not None else ""
+    yield (f"| speech clips emptied | - | {L['lost']} of {L['n']} | by a veto {L['vetoed']}, gained {L['gained']}"
+           f"{review}{noise} | {ok(L)} |")
     if "false_reject" in res:
         d = res["false_reject"]
         yield f"| false rejection | {fmt_pct(d['base'])} ({d['kb']}/{d['n']}) | {fmt_pct(d['cand'])} ({d['kc']}/{d['n']}) | | {ok(d)} |"
@@ -174,12 +205,12 @@ def main():
             cand = groups.get((mode, a.candidate))
             if not base or not cand:
                 continue
-            res = evaluate(base, cand)
+            rep = evaluate(base, groups[(mode, a.repeat)]) if a.repeat and groups.get((mode, a.repeat)) else None
+            res = evaluate(base, cand, rep)
             all_pass &= res["pass"]
             result[f"{name}:{mode}"] = res
             print("\n".join(lines(name, mode, res, f"{a.candidate} vs {a.base}")))
-            if a.repeat and groups.get((mode, a.repeat)):
-                rep = evaluate(base, groups[(mode, a.repeat)])
+            if rep:
                 result[f"{name}:{mode}:noise"] = rep
                 print("\n".join(lines(name, mode, rep, f"noise floor, {a.repeat} vs {a.base}")))
     print(f"\nOverall: {'PASS' if all_pass else 'FAIL'}")
