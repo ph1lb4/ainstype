@@ -307,19 +307,19 @@ def tts_all():
 
 
 # ---------------------------------------------------------------- VoxPopuli
-VOX_URL = "https://huggingface.co/datasets/facebook/voxpopuli/resolve/main/{lang}/test-00000-of-00001.parquet"
+VOX_URL = "https://huggingface.co/datasets/facebook/voxpopuli/resolve/main/{lang}/{split}-00000-of-00001.parquet"
 VOX_SCAN = 320  # rows read per language; the test files are shuffled across sessions
 
 
-def fetch_voxpopuli():
-    """Stream the first VOX_SCAN rows of each test parquet (no full download)."""
+def fetch_voxpopuli(split="test", folder="voxpopuli"):
+    """Stream the first VOX_SCAN rows of each parquet (no full download)."""
     import fsspec
     import pyarrow.parquet as pq
     for lang in ("de", "en"):
-        out = DL / f"voxpopuli/{lang}"
+        out = DL / f"{folder}/{lang}"
         out.mkdir(parents=True, exist_ok=True)
         rows = []
-        with fsspec.open(VOX_URL.format(lang=lang), "rb", block_size=1 << 20) as fh:
+        with fsspec.open(VOX_URL.format(lang=lang, split=split), "rb", block_size=1 << 20) as fh:
             pf = pq.ParquetFile(fh, pre_buffer=False, buffer_size=1 << 20)
             cols = ["audio_id", "audio", "raw_text", "normalized_text", "speaker_id", "is_gold_transcript"]
             for batch in pf.iter_batches(batch_size=40, row_groups=[0], columns=cols):
@@ -355,18 +355,18 @@ def wav_seconds(path):
     return frames / rate if rate else 0.0
 
 
-def voxpopuli(count=130):
+def voxpopuli(count=130, folder="voxpopuli", prefix="vox", source="voxpopuli"):
     """Only utterances whose raw transcript matches the normalized one word
     for word: VoxPopuli's raw_text sometimes misses words at the segment edges,
     and normalized_text spells out numbers. What is left has an exact,
     properly cased reference."""
     for lang in ("de", "en"):
-        meta = DL / f"voxpopuli/{lang}/meta.tsv"
+        meta = DL / f"{folder}/{lang}/meta.tsv"
         with open(meta, encoding="utf-8", newline="") as f:
             rows = list(csv.DictReader(f, delimiter="\t"))
         picked, speakers = [], {}
         for r in rows:
-            src = DL / f"voxpopuli/{lang}/{r['audio_id']}.wav"
+            src = DL / f"{folder}/{lang}/{r['audio_id']}.wav"
             if r["is_gold"] != "True" or not r["raw_text"].strip() or _plain(r["raw_text"]) != _plain(r["normalized_text"]):
                 continue
             if not 1.5 <= wav_seconds(src) <= 20:
@@ -379,14 +379,33 @@ def voxpopuli(count=130):
             if len(picked) >= count:
                 break
         for r, src in picked:
-            dst = DATA / f"voxpopuli/{lang}/{r['audio_id']}.wav"
+            dst = DATA / f"{folder}/{lang}/{r['audio_id']}.wav"
             job(normalized, src, dst)
-            add(f"vox-{lang}-{r['audio_id']}", dst, f"vox_{lang}", lang, r["raw_text"].strip(), "voxpopuli")
+            add(f"{prefix}-{lang}-{r['audio_id']}", dst, f"vox_{lang}", lang, r["raw_text"].strip(), source)
+
+
+def vox_confirm():
+    """Fresh VoxPopuli draw from the validation split (no overlap with the
+    test rows above), for confirming frozen settings once. Writes
+    Eval/manifest-vox2.jsonl; categories stay vox_de / vox_en."""
+    if "--fetch" in sys.argv:
+        fetch_voxpopuli("validation", "voxpopuli2")
+    voxpopuli(folder="voxpopuli2", prefix="vox2", source="voxpopuli2")
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as ex:
+        for f in [ex.submit(fn, *a, **k) for fn, a, k in jobs]:
+            f.result()
+    with open(ROOT / "manifest-vox2.jsonl", "w", encoding="utf-8") as f:
+        for m in manifest:
+            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+    print(f"{len(manifest)} confirmation clips")
 
 
 def main():
     if "--fetch-voxpopuli" in sys.argv:
         fetch_voxpopuli()
+        return
+    if "--vox-confirm" in sys.argv:
+        vox_confirm()
         return
     for p in [DL / "fleurs/data/de_de/audio/dev.tar.gz", DL / "fleurs/data/en_us/audio/dev.tar.gz",
               DL / "esc50/esc50.zip"]:

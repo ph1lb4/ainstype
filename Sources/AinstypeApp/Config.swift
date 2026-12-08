@@ -14,9 +14,19 @@ struct RecordingConfig {
 
 struct TranscriptionConfig {
     var model: String = "openai_whisper-large-v3-v20240930_turbo_632MB"
-    /// Gate, trimming and hallucination filters. Off = the 0.8 behaviour, as
-    /// a kill switch in case quiet real speech ever gets suppressed.
+    /// Hallucination filtering. Off = the 0.8 behaviour, as a kill switch in
+    /// case real speech ever gets suppressed.
     var hallucinationFilter: Bool = true
+    /// Which filtering (`TranscriptionTuning.named`) when the filter is on.
+    /// "veto" (default): the 0.8 decode, output dropped only when the speech
+    /// detector heard no speech. "improved": the earlier gate, trim and
+    /// fallback cap; fewer hallucinations, but it loses some quiet speech.
+    var tuning: String = "veto"
+
+    var resolvedTuning: TranscriptionTuning {
+        guard hallucinationFilter else { return .baseline }
+        return TranscriptionTuning.named(tuning) ?? .veto
+    }
 }
 
 struct Config {
@@ -132,6 +142,7 @@ struct Config {
                 self.transcription.model = Self.mapModelName(model)
             }
             if let filter = trans["hallucination_filter"]?.bool { self.transcription.hallucinationFilter = filter }
+            if let tuning = trans["tuning"]?.string { self.transcription.tuning = tuning }
         }
     }
 
@@ -195,7 +206,7 @@ extension Config {
         TranscriptionSettings(
             language: language,
             languages: languages,
-            tuning: transcription.hallucinationFilter ? .improved : .baseline,
+            tuning: transcription.resolvedTuning,
             promptTokens: promptTokens,
             liveMode: liveMode,
             sampleRate: Float(recording.sampleRate)

@@ -18,7 +18,9 @@ let package = Package(
         .target(
             name: "AinstypeCore",
             dependencies: ["WhisperKit", "TOMLKit"],
-            path: "Sources/AinstypeCore"
+            path: "Sources/AinstypeCore",
+            // Silero VAD v6 (MIT), compiled CoreML model.
+            resources: [.copy("Resources/silero-vad.mlmodelc")]
         ),
         .executableTarget(
             name: "AinstypeApp",

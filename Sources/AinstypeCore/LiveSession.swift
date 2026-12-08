@@ -25,6 +25,8 @@ public final class LiveSession {
     /// Eval counters: how many WhisperKit passes ran and how long they took.
     public private(set) var decodeCount = 0
     public private(set) var decodeSeconds: Double = 0
+    /// Language of the most recent decode.
+    private var lastDecodeLanguage: String?
     /// Why the last emitted chunk was suppressed, if it was.
     public private(set) var lastDropReason: String?
 
@@ -32,10 +34,32 @@ public final class LiveSession {
     /// for recovery via the history window if inserting failed.
     public var transcript: String { assembler.transcript }
 
+    /// Speech detector state over the growing buffer (veto tuning only).
+    private let speechStream: SpeechStream?
+
     public init(transcriber: Transcriber, settings: TranscriptionSettings, dictionary: DictionaryManager) {
         self.transcriber = transcriber
         self.settings = settings
         self.assembler = LiveTextAssembler(dictionary: dictionary)
+        speechStream = settings.tuning.veto ? SpeechDetector.shared.map(SpeechStream.init) : nil
+    }
+
+    /// Veto tuning: evidence for the audio from `lastConfirmedEnd` on.
+    private func speechCheck(_ samples: [Float]) -> SpeechCheck? {
+        guard tuning.veto, let speechStream else { return nil }
+        speechStream.extend(samples)
+        return SpeechCheck(samples, sampleRate: settings.sampleRate, tuning: tuning, probabilities: speechStream.probabilities)
+    }
+
+    /// Skip decoding the region after the last confirmed point when neither
+    /// the energy gate nor the speech detector finds anything there.
+    private func vetoedBeforeDecode(_ check: inout SpeechCheck?) -> Bool {
+        guard tuning.vetoBeforeDecode, var c = check else { return false }
+        defer { check = c }
+        if c.energy.passes(tuning.voiced, from: lastConfirmedEnd) { return false }
+        if c.heardSpeech(from: lastConfirmedEnd) { return false }
+        lastDropReason = "nospeech"
+        return true
     }
 
     private var tuning: TranscriptionTuning { settings.tuning }
@@ -50,6 +74,8 @@ public final class LiveSession {
         let totalSeconds = Float(input.count) / settings.sampleRate
         let confirmBefore = totalSeconds - confirmationMargin
         guard confirmBefore > lastConfirmedEnd else { return nil }
+        var check = speechCheck(input)
+        if vetoedBeforeDecode(&check) { return nil }
 
         let segments = try await transcribe(input, activity: activity, using: wk)
         let units = confirmableUnits(segments)
@@ -64,6 +90,13 @@ public final class LiveSession {
             lastDropReason = reason
             return nil
         }
+        if var c = check, let reason = Transcriber.vetoReason(
+            text: text, segments: chunkSegments.map(Transcriber.stat), speech: &c,
+            language: lastDecodeLanguage, allowedLanguages: settings.languages, from: previousEnd, to: confirmBefore
+        ) {
+            lastDropReason = reason
+            return nil
+        }
         return assembler.assemble(text)
     }
 
@@ -74,12 +107,21 @@ public final class LiveSession {
             Logger.log("Live finish: skipping final decode (model unavailable or silence gate)")
             return assembler.flushPending()
         }
+        var check = speechCheck(input)
+        if vetoedBeforeDecode(&check) { return assembler.flushPending() }
         let segments = try await transcribe(input, activity: activity, using: wk)
         let remaining = confirmableUnits(segments).filter { $0.end > lastConfirmedEnd }
         var text = remaining.map { $0.text }.joined()
 
         let tailSegments = segments.filter { $0.end > lastConfirmedEnd }
         if let reason = chunkDropReason(text, segments: tailSegments, activity: activity) {
+            lastDropReason = reason
+            text = ""
+        }
+        if var c = check, let reason = Transcriber.vetoReason(
+            text: text, segments: tailSegments.map(Transcriber.stat), speech: &c,
+            language: lastDecodeLanguage, allowedLanguages: settings.languages, from: lastConfirmedEnd
+        ) {
             lastDropReason = reason
             text = ""
         }
@@ -168,6 +210,7 @@ public final class LiveSession {
         )
         decodeCount += 1
         decodeSeconds += decoded.seconds
+        lastDecodeLanguage = decoded.language
 
         if tuning.gate == .voiced, language == nil {
             if let detected = decoded.language, !settings.languages.isEmpty, !settings.languages.contains(detected) {

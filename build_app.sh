@@ -49,6 +49,9 @@ install_name_tool -add_rpath "@executable_path/../Frameworks" "${APP_DIR}/Conten
 # Copy app icon
 cp "AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
 
+# Speech detector model (Silero VAD, MIT), looked up in Contents/Resources
+cp -R "${BUILD_DIR}/AinstypeApp_AinstypeCore.bundle/Contents/Resources/silero-vad.mlmodelc" "${APP_DIR}/Contents/Resources/"
+
 # Create PkgInfo
 echo -n "APPL????" > "${APP_DIR}/Contents/PkgInfo"
 

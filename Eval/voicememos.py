@@ -322,6 +322,21 @@ def consensus():
     print(json.dumps(counts))
 
 
+def review_manifest():
+    """The unreviewed review.tsv rows as category vm_review, no reference.
+    These are the hard utterances (quiet, distant, mumbled) the consensus set
+    leaves out; a variant that empties one where baseline typed something is
+    a potential false rejection."""
+    rows = (VM / "review.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    with open(VM / "review-manifest.jsonl", "w", encoding="utf-8") as f:
+        for line in rows:
+            cid, path, lang = line.split("\t")[:3]
+            f.write(json.dumps(dict(id=cid, path=path, category="vm_review", lang=lang, reference="",
+                                    source="voicememo:review"), ensure_ascii=False) + "\n")
+    print(f"{len(rows)} review segments")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    {"convert": convert, "segment": segment, "apple-input": apple_input, "consensus": consensus}.get(cmd, lambda: sys.exit(__doc__))()
+    {"convert": convert, "segment": segment, "apple-input": apple_input, "consensus": consensus,
+     "review-manifest": review_manifest}.get(cmd, lambda: sys.exit(__doc__))()

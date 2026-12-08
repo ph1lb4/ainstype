@@ -45,6 +45,8 @@ class Pipeline {
         status: @escaping (String) -> Void
     ) async {
         let model = config.transcription.model
+        // Load the speech detector now, not on the first dictation.
+        Task.detached(priority: .utility) { _ = SpeechDetector.shared }
 
         do {
             let modelPath: String

@@ -27,12 +27,19 @@ WER_GROUPS = [("de", {"de", "user_de"}), ("en", {"en", "user_en"}), ("mixed", {"
               ("vox_de", {"vox_de"}), ("vox_en", {"vox_en"}), ("vm_speech", {"vm_speech"})]
 
 
-def fnv_split(cid):
+def fnv(text):
     h = 2166136261
-    for b in cid.encode():
+    for b in text.encode():
         h ^= b
         h = (h * 16777619) & 0xFFFFFFFF
-    return "dev" if h % 10 < 4 else "test"
+    return h
+
+
+def fnv_split(cid):
+    """Same as split(of:) in ainstype-eval. Voice memos split 50/50 by memo."""
+    if cid.startswith("vm-"):
+        return "dev" if fnv(cid.rsplit("-", 1)[0]) % 10 < 5 else "test"
+    return "dev" if fnv(cid) % 10 < 4 else "test"
 
 
 def norm(text):

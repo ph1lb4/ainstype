@@ -139,3 +139,79 @@ final class PromptBuilderTests: XCTestCase {
         XCTAssertLessThanOrEqual(tokens.count, PromptBuilder.maxTokens)
     }
 }
+
+final class VetoTests: XCTestCase {
+    private let tuning = TranscriptionTuning.veto
+
+    private func segment(_ text: String, logprob: Float = -0.2, temperature: Float = 0) -> SegmentStat {
+        SegmentStat(text: text, start: 0, end: 1, temperature: temperature, avgLogprob: logprob,
+                    compressionRatio: 1, dropReason: nil)
+    }
+
+    /// Evidence for 2 s of audio where the detector heard speech or not.
+    private func check(speech: Bool) -> SpeechCheck {
+        let probs = [Float](repeating: speech ? 0.9 : 0.05, count: 62)
+        return SpeechCheck([Float](repeating: 0, count: 32000), sampleRate: 16000, tuning: tuning,
+                           probabilities: SpeechProbabilities(probabilities: probs))
+    }
+
+    private func reason(_ text: String, logprob: Float = -0.2, temperature: Float = 0, speech: Bool,
+                        language: String? = "en") -> String? {
+        var c = check(speech: speech)
+        return Transcriber.vetoReason(text: text, segments: [segment(text, logprob: logprob, temperature: temperature)],
+                                      speech: &c, language: language, allowedLanguages: ["de", "en"])
+    }
+
+    func testBaselineHasNoVeto() {
+        XCTAssertFalse(TranscriptionTuning.baseline.veto)
+        XCTAssertTrue(TranscriptionTuning.veto.veto)
+        XCTAssertEqual(TranscriptionTuning.veto.gate, .peak)
+        XCTAssertEqual(TranscriptionTuning.veto.temperatureFallbackCount, TranscriptionTuning.baseline.temperatureFallbackCount)
+        XCTAssertNil(TranscriptionTuning.veto.trailingPadSeconds)
+    }
+
+    func testPoliteCloserKeptWhenSpeechHeard() {
+        XCTAssertNil(reason("Thank you.", logprob: -0.9, speech: true))
+    }
+
+    func testPoliteCloserDroppedWithoutSpeech() {
+        XCTAssertEqual(reason("Thank you.", speech: false), "nospeech")
+    }
+
+    func testConfidentTextKeptEvenWithoutSpeech() {
+        // Conjunctive: the detector alone never drops text.
+        XCTAssertNil(reason("Ich schicke dir die Unterlagen.", speech: false))
+    }
+
+    func testSuspiciousSignalsWithoutSpeech() {
+        XCTAssertEqual(reason("Something odd.", logprob: -0.9, speech: false), "nospeech")
+        XCTAssertEqual(reason("Something odd.", temperature: 0.2, speech: false), "nospeech")
+        XCTAssertEqual(reason("Gracias.", speech: false, language: "es"), "nospeech")
+        XCTAssertNil(reason("Gracias.", speech: true, language: "es"))
+    }
+
+    func testCreditsAlwaysDropped() {
+        XCTAssertEqual(reason("Untertitel im Auftrag des ZDF", speech: true), "credit")
+        XCTAssertEqual(reason("*cough*", speech: true), "annotation")
+    }
+
+    func testDetectorModelLoadsAndHearsNoSpeechInSilence() throws {
+        let detector = try XCTUnwrap(SpeechDetector.shared)
+        var rng = SystemRandomNumberGenerator()
+        let noise = (0..<32000).map { _ in Float.random(in: -0.001...0.001, using: &rng) }
+        let probs = detector.analyze(noise)
+        XCTAssertEqual(probs.probabilities.count, 32000 / SpeechDetector.frameSamples)
+        XCTAssertLessThan(probs.speechSeconds(threshold: 0.5), 0.1)
+    }
+
+    func testStreamMatchesWholeBufferAnalysis() throws {
+        let detector = try XCTUnwrap(SpeechDetector.shared)
+        let audio = (0..<24000).map { i in 0.1 * sin(2 * Float.pi * 220 * Float(i) / 16000) }
+        let whole = detector.analyze(audio).probabilities
+        let stream = SpeechStream(detector: detector)
+        stream.extend(Array(audio[..<10000]))
+        stream.extend(audio)
+        XCTAssertEqual(stream.probabilities.probabilities.count, whole.count)
+        for (a, b) in zip(stream.probabilities.probabilities, whole) { XCTAssertEqual(a, b, accuracy: 1e-4) }
+    }
+}

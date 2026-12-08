@@ -52,13 +52,21 @@ struct Clip: Codable {
 }
 
 /// Stable dev/test split by ID (FNV-1a), identical to Eval/report.py.
+/// Voice memo clips split by memo, 50/50, so utterances of one recording
+/// never land on both sides.
 func split(of id: String) -> String {
-    var hash: UInt32 = 2_166_136_261
-    for byte in id.utf8 {
-        hash ^= UInt32(byte)
-        hash = hash &* 16_777_619
+    func fnv(_ s: Substring) -> UInt32 {
+        var hash: UInt32 = 2_166_136_261
+        for byte in s.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16_777_619
+        }
+        return hash
     }
-    return hash % 10 < 4 ? "dev" : "test"
+    if id.hasPrefix("vm-"), let dash = id.lastIndex(of: "-") {
+        return fnv(id[..<dash]) % 10 < 5 ? "dev" : "test"
+    }
+    return fnv(id[...]) % 10 < 4 ? "dev" : "test"
 }
 
 func loadManifest(_ path: String) -> [Clip] {
@@ -341,7 +349,7 @@ func vadStats(_ args: Args) throws {
 }
 
 enum AnyCodable: Encodable {
-    case s(String), f(Float), b(Bool), g([String: [Float]])
+    case s(String), f(Float), b(Bool), g([String: [Float]]), a([Float])
     func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer()
         switch self {
@@ -349,8 +357,36 @@ enum AnyCodable: Encodable {
         case .f(let v): try c.encode(v)
         case .b(let v): try c.encode(v)
         case .g(let v): try c.encode(v)
+        case .a(let v): try c.encode(v)
         }
     }
+}
+
+/// Per clip: energy gate and Silero speech stats, so veto thresholds can be
+/// tuned offline against existing decodes.
+func speechStats(_ args: Args) throws {
+    let clips = loadManifest(args["manifest"] ?? evalRoot.appendingPathComponent("manifest.jsonl").path)
+    guard let detector = SpeechDetector.shared else { fail("Speech detector model not found") }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    var vadTime = 0.0, audioTime = 0.0
+    for clip in clips {
+        let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: dataRoot.appendingPathComponent(clip.path).path)
+        let energy = VoiceActivity(audio, sampleRate: 16000, params: VoiceActivity.Params())
+        let start = CFAbsoluteTimeGetCurrent()
+        let speech = detector.analyze(audio)
+        vadTime += CFAbsoluteTimeGetCurrent() - start
+        audioTime += Double(audio.count) / 16000
+        let row: [String: AnyCodable] = [
+            "id": .s(clip.id), "category": .s(clip.category), "source": .s(clip.source),
+            "seconds": .f(Float(audio.count) / 16000),
+            "peakGate": .b(AudioGate.shouldTranscribe(audio, sampleRate: 16000)),
+            "energyGate": .b(energy.passes(VoiceActivity.Params())),
+            "probs": .a(speech.probabilities.map { ($0 * 1000).rounded() / 1000 }),
+        ]
+        print(String(data: try encoder.encode(row), encoding: .utf8)!)
+    }
+    eprint(String(format: "VAD %.2f s for %.0f s of audio", vadTime, audioTime))
 }
 
 // MARK: - Baseline check
@@ -494,6 +530,8 @@ case "run":
     do { try await runEval(args) } catch { fail("Eval failed: \(error)") }
 case "vad-stats":
     do { try vadStats(args) } catch { fail("vad-stats failed: \(error)") }
+case "speech-stats":
+    do { try speechStats(args) } catch { fail("speech-stats failed: \(error)") }
 case "verify-baseline":
     do { try await verifyBaseline(args) } catch { fail("Verify failed: \(error)") }
 case "record":

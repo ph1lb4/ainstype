@@ -60,6 +60,35 @@ public struct TranscriptOutcome: Codable, Sendable {
     public init() {}
 }
 
+/// Energy and speech-detector evidence for one buffer. The speech detector
+/// only runs when a veto needs it, so speech with clear energy costs nothing.
+struct SpeechCheck {
+    let tuning: TranscriptionTuning
+    let energy: VoiceActivity
+    let energyPasses: Bool
+    private let samples: [Float]
+    private var probabilities: SpeechProbabilities?
+
+    init(_ samples: [Float], sampleRate: Float, tuning: TranscriptionTuning, probabilities: SpeechProbabilities? = nil) {
+        self.tuning = tuning
+        self.samples = tuning.veto ? samples : []
+        energy = VoiceActivity(tuning.veto ? samples : [], sampleRate: sampleRate, params: tuning.voiced)
+        energyPasses = energy.passes(tuning.voiced)
+        self.probabilities = probabilities
+    }
+
+    /// Whether the detector heard speech in [start, end). Without a model
+    /// (should not happen) it assumes speech, so nothing gets vetoed.
+    mutating func heardSpeech(from start: Float = 0, to end: Float? = nil) -> Bool {
+        if probabilities == nil {
+            guard let detector = SpeechDetector.shared else { return true }
+            probabilities = detector.analyze(samples)
+        }
+        return probabilities!.speechSeconds(threshold: tuning.vetoSpeechThreshold, from: start, to: end)
+            >= tuning.vetoMinSpeechSeconds
+    }
+}
+
 /// Turns audio into text: gate, decode, filter. No UI, no clipboard, so the
 /// app and the eval tool run exactly the same code.
 public final class Transcriber: @unchecked Sendable {
@@ -112,16 +141,58 @@ public final class Transcriber: @unchecked Sendable {
         case .peak:
             outcome.gatePassed = AudioGate.shouldTranscribe(audio, sampleRate: settings.sampleRate)
             guard outcome.gatePassed else { return outcome }
-            // Frozen 0.8 decode path.
+            var speech = SpeechCheck(audio, sampleRate: settings.sampleRate, tuning: tuning)
+            if tuning.veto {
+                outcome.voicedSeconds = speech.energy.voicedSeconds()
+                outcome.longestRunSeconds = speech.energy.longestRunSeconds()
+                if tuning.vetoBeforeDecode, !speech.energyPasses, !speech.heardSpeech() {
+                    outcome.gatePassed = false
+                    outcome.dropReason = "nospeech"
+                    return outcome
+                }
+            }
+            // Frozen 0.8 decode path (the veto-trim ablation cuts trailing silence first).
+            var input = audio
+            if tuning.veto, tuning.trailingPadSeconds != nil {
+                let tail = VoiceActivity(audio, sampleRate: settings.sampleRate, params: tuning.tailVoiced)
+                input = Self.trimmed(audio, activity: tail, settings: settings)
+            }
             let options = Self.makeDecodingOptions(language: settings.language, tuning: tuning)
             let start = CFAbsoluteTimeGetCurrent()
-            let results = try await wk.transcribe(audioArray: audio, decodeOptions: options)
+            var results = try await wk.transcribe(audioArray: input, decodeOptions: options)
             outcome.decodeSeconds = CFAbsoluteTimeGetCurrent() - start
             outcome.decodes = 1
+            if tuning.languageRetry, settings.language == nil, let lang = results.first?.language,
+               !settings.languages.isEmpty, !settings.languages.contains(lang)
+            {
+                // Accented speech detected as another language: keep the
+                // first decode unless a decode in an allowed language is
+                // more confident.
+                var best = (results, Self.meanLogprob(results.flatMap { $0.segments }.map(Self.stat)))
+                for allowed in settings.languages {
+                    let retryStart = CFAbsoluteTimeGetCurrent()
+                    let retry = try await wk.transcribe(
+                        audioArray: input,
+                        decodeOptions: Self.makeDecodingOptions(language: allowed, tuning: tuning)
+                    )
+                    outcome.decodeSeconds += CFAbsoluteTimeGetCurrent() - retryStart
+                    outcome.decodes += 1
+                    let score = Self.meanLogprob(retry.flatMap { $0.segments }.map(Self.stat))
+                    if !retry.flatMap({ $0.segments }).isEmpty, score > best.1 { best = (retry, score) }
+                }
+                results = best.0
+            }
             outcome.language = results.first?.language
             outcome.segments = results.flatMap { $0.segments }.map(Self.stat)
             outcome.text = results.map { $0.text }.joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if tuning.veto, let reason = Self.vetoReason(
+                text: outcome.text, segments: outcome.segments, speech: &speech,
+                language: outcome.language, allowedLanguages: settings.languages
+            ) {
+                outcome.dropReason = reason
+                outcome.text = ""
+            }
             return outcome
 
         case .voiced:
@@ -203,6 +274,34 @@ public final class Transcriber: @unchecked Sendable {
         guard let first = allowed.first else { return "en" }
         guard let detection = try? await wk.detectLangauge(audioArray: samples) else { return first }
         return allowed.max { (detection.langProbs[$0] ?? -.infinity) < (detection.langProbs[$1] ?? -.infinity) } ?? first
+    }
+
+    /// Post-decode veto (veto tuning): drop decoded text only when the
+    /// speech detector heard no speech and the text looks invented.
+    ///
+    /// Invented-looking: a known hallucination (credit, annotation, polite
+    /// closer), mean avg logprob below `vetoLogprob`, any temperature
+    /// fallback, or a language outside the user's languages (claps decode
+    /// as "Gracias.", silence as "Продолжение следует...").
+    static func vetoReason(text: String, segments: [SegmentStat], speech: inout SpeechCheck,
+                           language: String? = nil, allowedLanguages: [String] = [],
+                           from start: Float = 0, to end: Float? = nil) -> String? {
+        let tuning = speech.tuning
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard tuning.veto, !trimmed.isEmpty else { return nil }
+        if tuning.vetoCreditsAlways {
+            if HallucinationFilter.containsCredit(trimmed) { return "credit" }
+            if HallucinationFilter.isOnlyAnnotation(trimmed) { return "annotation" }
+        }
+        guard tuning.vetoAfterDecode else { return nil }
+        let suspicious = HallucinationFilter.containsCredit(trimmed)
+            || HallucinationFilter.isOnlyAnnotation(trimmed)
+            || HallucinationFilter.isPolitePhrase(trimmed)
+            || meanLogprob(segments) < tuning.vetoLogprob
+            || segments.contains { $0.temperature > 0 }
+            || (language.map { !allowedLanguages.isEmpty && !allowedLanguages.contains($0) } ?? false)
+        guard suspicious, !speech.heardSpeech(from: start, to: end) else { return nil }
+        return "nospeech"
     }
 
     static func stat(_ s: TranscriptionSegment) -> SegmentStat {

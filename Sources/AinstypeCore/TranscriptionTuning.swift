@@ -54,6 +54,28 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
     /// Bias decoding with dictionary terms via the initial prompt.
     public var usePrompt = false
 
+    /// Veto-only filtering on top of the baseline decode (peak gate only).
+    /// The text is either exactly what baseline produces or nothing, so it
+    /// cannot change words, only drop output. Every veto needs the speech
+    /// detector (Silero VAD) to agree that there was no speech.
+    public var veto = false
+    /// "No speech" = less than this much audio with speech probability >= `vetoSpeechThreshold`.
+    public var vetoMinSpeechSeconds: Float = 0.1
+    public var vetoSpeechThreshold: Float = 0.5
+    /// Skip the decode when the energy gate (`voiced`) also finds nothing.
+    public var vetoBeforeDecode = true
+    /// After decoding, with no speech detected, drop text that looks
+    /// invented (see `Transcriber.vetoReason`).
+    public var vetoAfterDecode = true
+    public var vetoLogprob: Float = -0.7
+    /// Drop subtitle credits and sound annotations even when the detector
+    /// heard speech (they are never dictation).
+    public var vetoCreditsAlways = true
+    /// When detection lands outside the allowed languages, also decode in
+    /// each allowed language and keep whichever decode has the best mean
+    /// avg logprob (the first decode included).
+    public var languageRetry = false
+
     public init(name: String, gate: Gate) {
         self.name = name
         self.gate = gate
@@ -79,6 +101,13 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         return t
     }()
 
+    /// Baseline decode plus vetoes: output is baseline text or nothing.
+    public static let veto: TranscriptionTuning = {
+        var t = TranscriptionTuning(name: "veto", gate: .peak)
+        t.veto = true
+        return t
+    }()
+
     public static func named(_ name: String) -> TranscriptionTuning? {
         switch name {
         case "baseline": return .baseline
@@ -88,6 +117,37 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
             var t = TranscriptionTuning.improved
             t.name = name
             t.usePrompt = true
+            return t
+        case "baseline-repeat":
+            // Same as baseline, for measuring run-to-run noise.
+            var t = TranscriptionTuning.baseline
+            t.name = name
+            return t
+        case "veto":
+            return .veto
+        case "veto-lang":
+            var t = TranscriptionTuning.veto
+            t.name = name
+            t.languageRetry = true
+            return t
+        case "veto-trim":
+            // Ablation: veto plus trailing-silence trim (batch only).
+            var t = TranscriptionTuning.veto
+            t.name = name
+            t.trailingPadSeconds = 0.3
+            return t
+        case "veto-pre":
+            // Ablation: only the pre-decode veto.
+            var t = TranscriptionTuning.veto
+            t.name = name
+            t.vetoAfterDecode = false
+            t.vetoCreditsAlways = false
+            return t
+        case "veto-post":
+            // Ablation: only the post-decode veto.
+            var t = TranscriptionTuning.veto
+            t.name = name
+            t.vetoBeforeDecode = false
             return t
         case "reference":
             // Pseudo-references (Eval/voicememos.py): no filters, temperature 0 only.
