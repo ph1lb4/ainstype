@@ -546,12 +546,18 @@ final class ClipboardHoldConfigTests: XCTestCase {
 // MARK: - Decoding options
 
 final class DecodingOptionsTests: XCTestCase {
-    /// Dictionary biasing must stay unwired until the upstream bug is fixed:
-    /// WhisperKit returns EMPTY transcriptions whenever promptTokens is set
-    /// (reproduced with synthesized speech that decodes fine without it;
-    /// verified broken in 0.17.0, 0.18.0 and 1.0.0).
+    /// The dictionary prompt stays off in what ships. WhisperKit 1.1.1 fixed
+    /// the empty output with promptTokens (broken 0.17.0 to 1.0.0), but on the
+    /// eval test split the prompt raised hallucination on non-speech from 1.8%
+    /// to 13.5%. Turn it on only with an eval run that shows it is safe.
     func testPromptTokensStayDisabled() {
+        XCTAssertFalse(TranscriptionTuning.improved.usePrompt)
         XCTAssertNil(Transcriber.makeDecodingOptions(language: nil).promptTokens)
+        XCTAssertNil(Transcriber.makeDecodingOptions(language: nil, tuning: .improved, promptTokens: [1, 2, 3]).promptTokens)
+        XCTAssertEqual(
+            Transcriber.makeDecodingOptions(language: nil, tuning: .named("improved-prompt")!, promptTokens: [1, 2, 3]).promptTokens,
+            [1, 2, 3]
+        )
     }
 
     /// With no configured language, detection must be requested explicitly —

@@ -12,11 +12,12 @@ public class DictionaryManager {
     private let path: URL
     private let lock = NSLock()
 
-    /// Custom terms ([terms] words/names in the TOML). No longer editable or
-    /// used for Whisper prompt biasing — WhisperKit (verified 0.17.0 through
-    /// 1.0.0) returns empty transcriptions when `promptTokens` is set — but the
-    /// section is preserved on save because the file is shared with the Python
-    /// CLI, which still reads it.
+    /// Custom terms ([terms] words/names in the TOML). Not editable in the UI.
+    /// They become the Whisper prompt only if `TranscriptionTuning.usePrompt`
+    /// is on, which it is not: WhisperKit 1.1.x decodes prompts fine (0.17.0
+    /// to 1.0.0 returned empty text), but the prompt makes Whisper invent
+    /// text over non-speech far more often. The section is preserved on save
+    /// because the file is shared with the Python CLI, which still reads it.
     private var terms: [String: [String]] = ["words": [], "names": []]
     private var replacements: [String: String] = [:]
 

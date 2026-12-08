@@ -21,3 +21,6 @@ appcast.xml
 # Eval audio and per-clip results (never commit: licensed/private audio, transcripts)
 Eval/data/
 Eval/results/raw/
+
+# Python bytecode
+__pycache__/

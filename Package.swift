@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "ainstype-eval", targets: ["AinstypeEval"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "1.0.0"),
+        .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.1"),
         .package(url: "https://github.com/LebJe/TOMLKit.git", from: "0.6.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
     ],

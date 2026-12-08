@@ -365,28 +365,49 @@ func verifyBaseline(_ args: Args) async throws {
     let transcriber = Transcriber { wk }
     let dictionary = DictionaryManager(path: evalRoot.appendingPathComponent("dictionary.toml"))
     let settings = TranscriptionSettings(tuning: .baseline, sampleRate: 16000)
-    var mismatches = 0
+    // Live: same buffers fed to both sessions.
+    func legacyLive(_ audio: [Float]) async throws -> String {
+        let old = LegacyLiveSession(wk: wk, language: nil, liveMode: .sentence, dictionary: dictionary)
+        var t = 1.0
+        while t < Double(audio.count) / 16000 {
+            _ = try await old.ingest(Array(audio[..<Int(t * 16000)]))
+            t += 1.5
+        }
+        _ = try await old.finish(audio)
+        return old.transcript
+    }
+    func currentLive(_ audio: [Float]) async throws -> String {
+        let new = LiveSession(transcriber: transcriber, settings: settings, dictionary: dictionary)
+        var t = 1.0
+        while t < Double(audio.count) / 16000 {
+            _ = try await new.ingest(Array(audio[..<Int(t * 16000)]))
+            t += 1.5
+        }
+        _ = try await new.finish(audio)
+        return new.transcript
+    }
+    var mismatches = 0, noisy = 0
     for clip in clips {
         let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: dataRoot.appendingPathComponent(clip.path).path)
         let legacy = try await legacyBatch(audio, wk: wk, language: nil)
         let current = try await transcriber.transcribe(audio, settings: settings).text
-        // Live: same buffers fed to both sessions.
-        let old = LegacyLiveSession(wk: wk, language: nil, liveMode: .sentence, dictionary: dictionary)
-        let new = LiveSession(transcriber: transcriber, settings: settings, dictionary: dictionary)
-        var t = 1.0
-        while t < Double(audio.count) / 16000 {
-            let samples = Array(audio[..<Int(t * 16000)])
-            _ = try await old.ingest(samples)
-            _ = try await new.ingest(samples)
-            t += 1.5
+        let oldLive = try await legacyLive(audio)
+        let newLive = try await currentLive(audio)
+        let batchOK = legacy == current, liveOK = oldLive == newLive
+        if batchOK && liveOK {
+            print("same \(clip.id)")
+            continue
         }
-        _ = try await old.finish(audio)
-        _ = try await new.finish(audio)
-        let batchOK = legacy == current, liveOK = old.transcript == new.transcript
-        if !batchOK || !liveOK { mismatches += 1 }
-        print("\(batchOK && liveOK ? "same" : "DIFF") \(clip.id)\(batchOK ? "" : " batch")\(liveOK ? "" : " live")")
+        // Temperature fallback samples with an unseeded RNG, so a decode that
+        // falls back can differ between two runs of the same code. If the
+        // frozen code disagrees with itself too, the diff is sampling noise.
+        let legacyAgain = batchOK ? legacy : try await legacyBatch(audio, wk: wk, language: nil)
+        let oldLiveAgain = liveOK ? oldLive : try await legacyLive(audio)
+        let sampling = (batchOK || legacyAgain != legacy) && (liveOK || oldLiveAgain != oldLive)
+        if sampling { noisy += 1 } else { mismatches += 1 }
+        print("\(sampling ? "noise" : "DIFF") \(clip.id)\(batchOK ? "" : " batch")\(liveOK ? "" : " live")")
     }
-    print("\(clips.count - mismatches)/\(clips.count) clips identical")
+    print("\(clips.count - mismatches - noisy)/\(clips.count) clips identical, \(noisy) differ only by sampling noise (the 0.8 code also disagrees with itself), \(mismatches) real differences")
 }
 
 // MARK: - Record

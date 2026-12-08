@@ -72,7 +72,10 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         t.maxCharsPerVoicedSecond = 0 // Off: real fast speech reached 69 chars per voiced second on dev.
         t.blocklist = true
         t.pinLanguageAfterVoicedSeconds = 3
-        t.usePrompt = false // Enabled with WhisperKit 1.1.1, which fixed empty output with promptTokens.
+        // Off: with WhisperKit 1.1.1 the prompt works and cuts WER (5.6% to 5.1%
+        // on test), but hallucination on non-speech rose from 1.8% to 13.5%
+        // ("Thank you.", "Sigh.", "Applaus") and latency by about 270 ms.
+        t.usePrompt = false
         return t
     }()
 
@@ -80,6 +83,18 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         switch name {
         case "baseline": return .baseline
         case "improved": return .improved
+        case "improved-prompt":
+            // Improved plus the dictionary terms as Whisper prompt.
+            var t = TranscriptionTuning.improved
+            t.name = name
+            t.usePrompt = true
+            return t
+        case "reference":
+            // Pseudo-references (Eval/voicememos.py): no filters, temperature 0 only.
+            var t = TranscriptionTuning.baseline
+            t.name = name
+            t.temperatureFallbackCount = 0
+            return t
         case "improved-raw":
             // Gate, trim, language and fallback cap only: for calibrating the filters.
             var t = TranscriptionTuning.improved
