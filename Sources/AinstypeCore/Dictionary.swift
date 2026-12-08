@@ -46,6 +46,9 @@ public class DictionaryManager {
         load()
     }
 
+    /// Custom terms (`[terms]` words and names), used as the Whisper prompt.
+    public var allTerms: [String: [String]] { lock.withLock { terms } }
+
     public var allReplacements: [String: String] { lock.withLock { replacements } }
 
     public func setReplacements(_ newReplacements: [String: String]) {

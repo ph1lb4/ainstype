@@ -1,0 +1,9 @@
+# Eval-only dictionary. The terms are the prompt for the improved variant and
+# appear in the "terms" clips (see build_dataset.py).
+[terms]
+words = ["Supabase", "Vercel", "Kubernetes", "WhisperKit", "TestFlight", "SwiftUI", "Grafana", "Postgres", "Sparkle", "Figma", "Xcode"]
+names = []
+
+[replacements]
+"new line" = "\n"
+"new paragraph" = "\n\n"

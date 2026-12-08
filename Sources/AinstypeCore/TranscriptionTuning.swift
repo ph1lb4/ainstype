@@ -62,7 +62,7 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         t.maxCharsPerVoicedSecond = 30
         t.blocklist = true
         t.pinLanguageAfterVoicedSeconds = 1.5
-        t.usePrompt = true
+        t.usePrompt = false // Enabled with WhisperKit 1.1.1, which fixed empty output with promptTokens.
         return t
     }()
 

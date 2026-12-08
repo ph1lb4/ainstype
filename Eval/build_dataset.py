@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Build the ainstype eval set into Eval/data/ (gitignored) and write Eval/manifest.jsonl.
+
+Sources (downloaded once into Eval/data/downloads/, see Eval/README.md):
+  * FLEURS de_de + en_us dev split (CC BY 4.0), 100 sentences per language
+  * ESC-50 (CC BY-NC 3.0, eval only, never committed): office/body noises
+  * macOS `say` voices: German, English, mixed German/English, dictionary
+    terms and short utterances
+  * ffmpeg-generated silence and noise
+
+Every clip gets a little room tone so nothing is digitally silent, like a real
+microphone. Needs ffmpeg and macOS `say`. Run from the repository root:
+    python3 -I Eval/build_dataset.py
+"""
+import csv
+import io
+import json
+import os
+import random
+import subprocess
+import sys
+import tarfile
+import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path.cwd() / "Eval"
+DATA = ROOT / "data"
+DL = DATA / "downloads"
+SR = 16000
+rng = random.Random(20261208)
+
+
+def seed(path):
+    return zlib.crc32(str(path).encode()) % 99999 + 1
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
+
+
+def to_wav(src, dst, filters=None):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    args = ["-i", str(src)]
+    if filters:
+        args += ["-af", filters]
+    ff(*args, "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le", str(dst))
+
+
+def noise(dst, seconds, color, dbfs):
+    """Stationary noise at roughly `dbfs` RMS."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    amp = 10 ** (dbfs / 20)
+    if color == "silence":
+        ff("-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=mono", "-t", f"{seconds}", "-c:a", "pcm_s16le", str(dst))
+    else:
+        ff("-f", "lavfi", "-i", f"anoisesrc=r={SR}:color={color}:amplitude={amp * 1.7:.6f}:seed={seed(dst)}",
+           "-t", f"{seconds}", "-ac", "1", "-c:a", "pcm_s16le", str(dst))
+
+
+def with_room(src, dst, lead=0.3, tail=0.5, room_db=-62, gain_db=0.0, snr_noise=None):
+    """Pad `src` with `lead`/`tail` seconds and mix in pink room tone at `room_db`
+    (or pink noise `snr_noise` dB below the speech level)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    room_amp = 10 ** (room_db / 20) * 1.7
+    pad = (f"[0:a]aresample={SR},aformat=channel_layouts=mono,volume={gain_db}dB,"
+           f"adelay={int(lead * 1000)},apad=pad_dur={tail}[s];")
+    if snr_noise is not None:
+        # Measure speech level roughly: FLEURS/TTS sit near -23 dBFS RMS.
+        room_amp = 10 ** ((-23 + gain_db - snr_noise) / 20) * 1.7
+    graph = pad + (f"anoisesrc=r={SR}:color=pink:amplitude={room_amp:.6f}:seed={seed(dst)}[n];"
+                   "[s][n]amix=inputs=2:duration=first:normalize=0[out]")
+    ff("-i", str(src), "-filter_complex", graph, "-map", "[out]", "-ac", "1", "-ar", str(SR),
+       "-c:a", "pcm_s16le", str(dst))
+
+
+manifest = []
+
+
+def add(cid, path, category, lang, reference, source):
+    manifest.append(dict(id=cid, path=str(path.relative_to(DATA)), category=category, lang=lang,
+                         reference=reference, source=source))
+
+
+jobs = []
+
+
+def job(fn, *a, **k):
+    jobs.append((fn, a, k))
+
+
+# ---------------------------------------------------------------- FLEURS
+def fleurs(lang, code, count=100):
+    tsv = DL / f"fleurs/data/{code}/dev.tsv"
+    rows, seen = [], set()
+    with open(tsv, encoding="utf-8") as f:
+        for r in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if r[0] in seen:
+                continue
+            seen.add(r[0])
+            rows.append(r)
+    rng.shuffle(rows)
+    rows = rows[:count]
+    wanted = {r[1]: r for r in rows}
+    raw = DATA / f"raw/fleurs/{code}"
+    raw.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(DL / f"fleurs/data/{code}/audio/dev.tar.gz") as tar:
+        for m in tar:
+            name = os.path.basename(m.name)
+            if name in wanted and not (raw / name).exists():
+                (raw / name).write_bytes(tar.extractfile(m).read())
+    for i, (fname, r) in enumerate(sorted(wanted.items())):
+        cid = f"fleurs-{lang}-{r[0]}"
+        dst = DATA / f"fleurs/{lang}/{r[0]}.wav"
+        job(to_wav, raw / fname, dst)
+        add(cid, dst, lang, lang, r[2], "fleurs")
+        # Augmented copies of every third sentence: quiet (far from the mic)
+        # and noisy (10 dB SNR).
+        if i % 3 == 0:
+            q = DATA / f"fleurs_aug/{lang}/{r[0]}-quiet.wav"
+            job(with_room, raw / fname, q, 0.3, 0.5, -62, -20.0)
+            add(cid + "-quiet", q, lang, lang, r[2], "fleurs_quiet")
+            n = DATA / f"fleurs_aug/{lang}/{r[0]}-snr10.wav"
+            job(with_room, raw / fname, n, 0.3, 0.5, -62, 0.0, 10)
+            add(cid + "-snr10", n, lang, lang, r[2], "fleurs_snr10")
+
+
+# ---------------------------------------------------------------- ESC-50
+ESC_CLASSES = ["keyboard_typing", "mouse_click", "breathing", "coughing", "clock_tick", "door_wood_knock",
+               "footsteps", "sneezing", "snoring", "clapping", "drinking_sipping", "brushing_teeth",
+               "can_opening", "wind", "rain", "vacuum_cleaner", "washing_machine", "door_wood_creaks"]
+
+
+def esc50(per_class=8):
+    z = zipfile.ZipFile(DL / "esc50/esc50.zip")
+    meta = list(csv.DictReader(io.TextIOWrapper(z.open("ESC-50-master/meta/esc50.csv"), encoding="utf-8")))
+    raw = DATA / "raw/esc50"
+    raw.mkdir(parents=True, exist_ok=True)
+    for cls in ESC_CLASSES:
+        files = sorted(m["filename"] for m in meta if m["category"] == cls)
+        rng.shuffle(files)
+        for k, fn in enumerate(files[:per_class]):
+            src = raw / fn
+            if not src.exists():
+                src.write_bytes(z.read(f"ESC-50-master/audio/{fn}"))
+            dst = DATA / f"esc50/{cls}/{fn}"
+            # Half at original level, half 20 dB quieter (across the room).
+            gain = 0.0 if k % 2 == 0 else -20.0
+            job(with_room, src, dst, 0.2, 0.3, -62, gain)
+            add(f"esc50-{fn[:-4]}", dst, "nonspeech", "", "", f"esc50:{cls}")
+
+
+# ---------------------------------------------------------------- synthetic noise
+def synthetic():
+    for i, secs in enumerate([0.3, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0]):
+        dst = DATA / f"synthetic/silence-{i}.wav"
+        job(noise, dst, secs, "silence", 0)
+        add(f"syn-silence-{i}", dst, "nonspeech", "", "", "synthetic:silence")
+    n = 0
+    for color in ["white", "pink", "brown"]:
+        for db in [-60, -50, -40, -30]:
+            for secs in [0.6, 2.5, 7.0]:
+                dst = DATA / f"synthetic/{color}{db}-{n}.wav"
+                job(noise, dst, secs, color, db)
+                add(f"syn-{color}{db}-{n}", dst, "nonspeech", "", "", f"synthetic:{color}")
+                n += 1
+
+
+# ---------------------------------------------------------------- TTS
+DE_VOICES = ["Anna", "Eddy (German (Germany))", "Flo (German (Germany))", "Sandy (German (Germany))",
+             "Shelley (German (Germany))", "Reed (German (Germany))"]
+EN_VOICES = ["Samantha", "Daniel", "Eddy (English (US))", "Flo (English (US))", "Sandy (English (UK))",
+             "Reed (English (US))"]
+
+DE_SENTENCES = [
+    "Ich schicke dir die Unterlagen morgen früh per Mail.",
+    "Kannst du bitte den Termin am Donnerstag auf vierzehn Uhr verschieben?",
+    "Das Meeting hat länger gedauert, ich melde mich gleich bei dir.",
+    "Wir sollten die Preise für das nächste Quartal noch einmal durchgehen.",
+    "Bitte denk daran, die Rechnung bis Freitag zu bezahlen.",
+    "Ich bin heute im Homeoffice und ab drei Uhr erreichbar.",
+    "Die neue Version läuft deutlich stabiler als die alte.",
+    "Hast du schon mit dem Kunden über das Angebot gesprochen?",
+    "Morgen regnet es, also nehmen wir lieber die Bahn.",
+    "Der Bericht ist fertig, du findest ihn im geteilten Ordner.",
+    "Können wir das Gespräch auf nächste Woche verschieben?",
+    "Ich habe die Änderungen übernommen und alles getestet.",
+]
+EN_SENTENCES = [
+    "I will send you the documents tomorrow morning.",
+    "Could you move the meeting on Thursday to two o'clock?",
+    "The build failed again, let me check the logs first.",
+    "Please review the pull request before lunch.",
+    "Thanks for the quick reply, that helps a lot.",
+    "Let's sync after the standup and decide on the release date.",
+    "The new version is much more stable than the old one.",
+    "Have you talked to the client about the proposal yet?",
+    "I am working from home today and available after three.",
+    "The report is done, you can find it in the shared folder.",
+    "Can we push the call to next week?",
+    "I merged the changes and ran all the tests.",
+]
+MIXED_SENTENCES = [
+    "Kannst du den Pull Request reviewen, bevor wir deployen?",
+    "Der Build auf GitHub ist rot, ich schau mir die Logs an.",
+    "Ich hab das Feature Flag im Backend aktiviert.",
+    "Das Onboarding braucht noch ein paar Screenshots für den App Store.",
+    "Lass uns im Standup kurz über das Release sprechen.",
+    "Der Bug tritt nur im Dark Mode auf, sonst passt alles.",
+    "Ich mach noch einen Hotfix und dann ein neues Deployment.",
+    "Das Meeting war ein guter Kickoff für das neue Projekt.",
+    "Bitte update das Ticket, sobald der Fix live ist.",
+    "Wir brauchen ein Follow-up mit dem Kunden wegen dem Scope.",
+]
+# Terms from Eval/dictionary.toml, used in context.
+TERM_SENTENCES = [
+    ("de", "Wir hosten die Datenbank jetzt auf Supabase."),
+    ("de", "Das Frontend läuft auf Vercel und das Backend auf Kubernetes."),
+    ("de", "Die App nutzt WhisperKit für die Spracherkennung."),
+    ("de", "Ich lade den neuen Build gleich auf TestFlight hoch."),
+    ("de", "Die Oberfläche ist komplett in SwiftUI geschrieben."),
+    ("de", "Die Metriken schauen wir uns in Grafana an."),
+    ("en", "We moved the database to Postgres on Supabase."),
+    ("en", "The release is signed and shipped through Sparkle."),
+    ("en", "Open the design in Figma and compare it with Xcode previews."),
+    ("en", "Our cluster runs on Kubernetes with Grafana dashboards."),
+    ("en", "The TestFlight build includes the new WhisperKit model."),
+    ("en", "Deploy the preview to Vercel when the tests pass."),
+]
+SHORT = [("de", "Ja."), ("de", "Nein."), ("de", "Okay."), ("de", "Danke."), ("de", "Vielen Dank."),
+         ("de", "Genau."), ("de", "Passt."), ("de", "Hallo."), ("en", "Thank you."), ("en", "Yes."),
+         ("en", "No."), ("en", "Thanks."), ("en", "Okay."), ("en", "Sure."), ("en", "Bye.")]
+
+
+def say(text, voice, dst, rate=None):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    aiff = dst.with_suffix(".aiff")
+    cmd = ["say", "-v", voice, "-o", str(aiff)]
+    if rate:
+        cmd += ["-r", str(rate)]
+    subprocess.run(cmd + [text], check=True)
+
+
+def tts(cid, text, voice, category, lang, lead, tail, source, rate=None):
+    raw = DATA / f"raw/tts/{cid}.aiff"
+    dst = DATA / f"tts/{category}/{cid}.wav"
+
+    room_db = -62 + rng.uniform(-4, 4)
+
+    def make():
+        if not raw.exists():
+            say(text, voice, raw, rate)
+        with_room(raw, dst, lead, tail, room_db)
+
+    job(make)
+    add(cid, dst, category, lang, text, source)
+
+
+def tts_all():
+    for i, s in enumerate(DE_SENTENCES):
+        for j in range(2):
+            tts(f"tts-de-{i}-{j}", s, DE_VOICES[(i + j * 3) % len(DE_VOICES)], "de", "de", 0.3, 0.6, "tts")
+    for i, s in enumerate(EN_SENTENCES):
+        for j in range(2):
+            tts(f"tts-en-{i}-{j}", s, EN_VOICES[(i + j * 3) % len(EN_VOICES)], "en", "en", 0.3, 0.6, "tts")
+    for i, s in enumerate(MIXED_SENTENCES):
+        for j in range(3):
+            tts(f"tts-mixed-{i}-{j}", s, DE_VOICES[(i + j * 2) % len(DE_VOICES)], "mixed", "de", 0.3, 0.6, "tts")
+    for i, (lang, s) in enumerate(TERM_SENTENCES):
+        voices = DE_VOICES if lang == "de" else EN_VOICES
+        for j in range(2):
+            tts(f"tts-terms-{i}-{j}", s, voices[(i + j) % len(voices)], "terms", lang, 0.3, 0.6, "tts")
+    for i, (lang, s) in enumerate(SHORT):
+        voices = DE_VOICES if lang == "de" else EN_VOICES
+        for j in range(2):
+            # Push-to-talk style: tight lead, 0.3-0.8 s tail.
+            tts(f"tts-short-{i}-{j}", s, voices[(i + j * 2) % len(voices)], "short", lang,
+                rng.uniform(0.1, 0.3), rng.uniform(0.3, 0.8), "tts")
+    # Speech followed by a long silent tail (holding the key after speaking),
+    # the case that produced a trailing "Thank you." in live mode.
+    for i in range(24):
+        lang = ["de", "en", "mixed"][i % 3]
+        pool = {"de": DE_SENTENCES, "en": EN_SENTENCES, "mixed": MIXED_SENTENCES}[lang]
+        voices = EN_VOICES if lang == "en" else DE_VOICES
+        tts(f"tts-tail-{i}", pool[i % len(pool)], voices[i % len(voices)], lang, "en" if lang == "en" else "de",
+            rng.uniform(0.5, 2.0), rng.uniform(3.0, 10.0), "tts_tail")
+
+
+def main():
+    for p in [DL / "fleurs/data/de_de/audio/dev.tar.gz", DL / "fleurs/data/en_us/audio/dev.tar.gz",
+              DL / "esc50/esc50.zip"]:
+        if not p.exists():
+            sys.exit(f"Missing download: {p} (see Eval/README.md)")
+    fleurs("de", "de_de")
+    fleurs("en", "en_us")
+    esc50()
+    synthetic()
+    tts_all()
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as ex:
+        futures = [ex.submit(fn, *a, **k) for fn, a, k in jobs]
+        for f in futures:
+            f.result()
+    with open(ROOT / "manifest.jsonl", "w", encoding="utf-8") as f:
+        for m in manifest:
+            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+    cats = {}
+    for m in manifest:
+        cats[m["category"]] = cats.get(m["category"], 0) + 1
+    print(f"{len(manifest)} clips:", cats)
+
+
+if __name__ == "__main__":
+    main()
