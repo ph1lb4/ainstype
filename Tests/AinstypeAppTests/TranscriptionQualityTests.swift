@@ -195,6 +195,13 @@ final class VetoTests: XCTestCase {
         XCTAssertEqual(reason("*cough*", speech: true), "annotation")
     }
 
+    func testCreditSegmentDetectedOnCleanText() {
+        XCTAssertEqual(Transcriber.cleanText("<|ja|><|transcribe|><|0.00|>ご視聴ありがとうございました<|2.02|><|endoftext|>"),
+                       "ご視聴ありがとうございました")
+        XCTAssertEqual(Transcriber.creditReason(Transcriber.cleanText("<|en|><|0.00|> *thud*<|2.04|>")), "annotation")
+        XCTAssertNil(Transcriber.creditReason("Across the United States of America."))
+    }
+
     func testDetectorModelLoadsAndHearsNoSpeechInSilence() throws {
         let detector = try XCTUnwrap(SpeechDetector.shared)
         var rng = SystemRandomNumberGenerator()

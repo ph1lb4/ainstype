@@ -29,8 +29,40 @@ listed as `noise` when the 0.8 code also disagrees with itself; speech clips
 should all be `same`. `improved-prompt` is `improved` with the dictionary
 terms as Whisper prompt (off in the app, see the 1.1.1 report).
 
+`veto` (what ships) decodes exactly like `baseline` and only ever drops
+output, so it cannot change words. It skips the decode when the energy gate
+and the Silero speech detector both find no speech, and drops decoded text
+when Silero heard no speech and the text looks invented (polite closer, low
+logprob, a temperature fallback, or a language outside `--languages`).
+Credits and sound annotations ("*cough*") are always dropped. Ablations:
+`veto-pre`, `veto-post`, `veto-trim`, `veto-lang` (decode again in each
+allowed language when detection lands outside them, keep the most
+confident). `baseline-repeat` is `baseline` again, for the noise floor.
+
 Thresholds are tuned on the `dev` split. Report numbers on `test`. Splits
-are fixed by a hash of the clip ID.
+are fixed by a hash of the clip ID; voice memo clips split 50/50 by memo.
+
+## Ship gate
+
+```bash
+python3 -I Eval/gate.py --candidate veto --repeat baseline-repeat \
+  main=Eval/results/raw/test.jsonl:test vox2=Eval/results/raw/vox2.jsonl \
+  vm=Eval/data/voicememos/results.jsonl:test review=Eval/data/voicememos/review.jsonl:test
+```
+
+Paired per clip, per dataset and mode: no speech clip emptied by a veto
+and no more emptied than a second baseline run; false rejection and short
+utterances no worse; hallucination lower (sign test); WER/CER not worse by
+sign test and CI upper bound within +0.3 pts or the noise floor; median
+paired latency delta at most +30 ms. See the docstring for details.
+
+Confirmation data, used once after freezing thresholds: the test splits, a
+fresh VoxPopuli draw from the validation parquet
+(`python3 -I Eval/build_dataset.py --vox-confirm --fetch`, writes
+`Eval/manifest-vox2.jsonl`), and the voice memo review rows
+(`python3 -I Eval/voicememos.py review-manifest`, category `vm_review`, no
+reference: the hard quiet utterances; any of them that baseline types and a
+variant empties counts as lost).
 
 ## Record your own clips
 
@@ -56,7 +88,7 @@ Then run only your clips (all of them, both splits):
 
 ```bash
 .build/release/ainstype-eval run --categories user_de,user_en,user_mixed,user_short,user_nonspeech \
-  --variants baseline,improved --out Eval/results/raw/user.jsonl
+  --variants baseline,veto --out Eval/results/raw/user.jsonl
 python3 -I Eval/report.py Eval/results/raw/user.jsonl --split all
 ```
 
@@ -120,7 +152,7 @@ which neither recognizer hears a word, like handling noise
 
 ```bash
 .build/release/ainstype-eval run --manifest Eval/data/voicememos/manifest.jsonl \
-  --categories vm_speech,vm_nonspeech --variants baseline,improved --modes batch,live \
+  --categories vm_speech,vm_nonspeech --variants baseline,veto --modes batch,live \
   --live-max-seconds 12 --out Eval/data/voicememos/results.jsonl
 python3 -I Eval/report.py Eval/data/voicememos/results.jsonl --split all
 ```
@@ -128,7 +160,7 @@ python3 -I Eval/report.py Eval/data/voicememos/results.jsonl --split all
 ## Full run
 
 ```bash
-.build/release/ainstype-eval run --split test --variants baseline,improved --modes batch,live \
+.build/release/ainstype-eval run --split test --variants baseline,veto --modes batch,live \
   --live-sources fleurs,tts,tts_tail,esc50,synthetic --live-max-seconds 12 \
   --out Eval/results/raw/test.jsonl
 python3 -I Eval/report.py Eval/results/raw/test.jsonl --json Eval/results/test-summary.json
@@ -138,7 +170,7 @@ The test split skips VoxPopuli in live mode (`--live-sources`). Run it on
 its own, all clips:
 
 ```bash
-.build/release/ainstype-eval run --categories vox_de,vox_en --variants baseline,improved \
+.build/release/ainstype-eval run --categories vox_de,vox_en --variants baseline,veto \
   --modes batch,live --live-max-seconds 12 --out Eval/results/raw/vox.jsonl
 python3 -I Eval/report.py Eval/results/raw/vox.jsonl --split all
 ```

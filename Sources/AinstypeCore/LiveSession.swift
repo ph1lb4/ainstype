@@ -231,6 +231,15 @@ public final class LiveSession {
             }
         }
 
+        if tuning.veto, tuning.vetoCreditsAlways {
+            // Blank credit and "*cough*" segments but keep their timing, so
+            // confirmation still moves past them.
+            for i in decoded.segments.indices where Transcriber.creditReason(decoded.segments[i].text) != nil {
+                lastDropReason = Transcriber.creditReason(decoded.segments[i].text)
+                decoded.segments[i].text = ""
+                decoded.segments[i].words = nil
+            }
+        }
         guard tuning.segmentFilter else { return decoded.segments }
         return decoded.segments.filter { !Transcriber.isFailedFallback(Transcriber.stat($0), tuning: tuning) }
     }

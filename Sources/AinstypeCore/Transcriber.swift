@@ -186,6 +186,23 @@ public final class Transcriber: @unchecked Sendable {
             outcome.segments = results.flatMap { $0.segments }.map(Self.stat)
             outcome.text = results.map { $0.text }.joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if tuning.veto, tuning.vetoCreditsAlways {
+                // A credit or "*thud*" segment never belongs in dictation, but
+                // it can trail real speech (a sampled fallback on the last
+                // window): drop that segment, not the whole output.
+                for i in outcome.segments.indices {
+                    if let reason = Self.creditReason(Self.cleanText(outcome.segments[i].text)) {
+                        outcome.segments[i].dropReason = reason
+                    }
+                }
+                let dropped = outcome.segments.filter { $0.dropReason != nil }
+                if !dropped.isEmpty {
+                    outcome.text = outcome.segments.filter { $0.dropReason == nil }
+                        .map { Self.cleanText($0.text) }.joined(separator: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if outcome.text.isEmpty { outcome.dropReason = dropped[0].dropReason }
+                }
+            }
             if tuning.veto, let reason = Self.vetoReason(
                 text: outcome.text, segments: outcome.segments, speech: &speech,
                 language: outcome.language, allowedLanguages: settings.languages
@@ -289,10 +306,7 @@ public final class Transcriber: @unchecked Sendable {
         let tuning = speech.tuning
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard tuning.veto, !trimmed.isEmpty else { return nil }
-        if tuning.vetoCreditsAlways {
-            if HallucinationFilter.containsCredit(trimmed) { return "credit" }
-            if HallucinationFilter.isOnlyAnnotation(trimmed) { return "annotation" }
-        }
+        if tuning.vetoCreditsAlways, let reason = creditReason(trimmed) { return reason }
         guard tuning.vetoAfterDecode else { return nil }
         let suspicious = HallucinationFilter.containsCredit(trimmed)
             || HallucinationFilter.isOnlyAnnotation(trimmed)
@@ -302,6 +316,20 @@ public final class Transcriber: @unchecked Sendable {
             || (language.map { !allowedLanguages.isEmpty && !allowedLanguages.contains($0) } ?? false)
         guard suspicious, !speech.heardSpeech(from: start, to: end) else { return nil }
         return "nospeech"
+    }
+
+    /// "credit" or "annotation" when `text` is a subtitle credit or only a
+    /// sound annotation, which never belong in dictation.
+    static func creditReason(_ text: String) -> String? {
+        if HallucinationFilter.containsCredit(text) { return "credit" }
+        if HallucinationFilter.isOnlyAnnotation(text) { return "annotation" }
+        return nil
+    }
+
+    /// Segment text without Whisper's special tokens (`<|en|>`, `<|0.00|>`).
+    static func cleanText(_ text: String) -> String {
+        text.replacingOccurrences(of: #"<\|[^|]*\|>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func stat(_ s: TranscriptionSegment) -> SegmentStat {
