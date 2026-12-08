@@ -109,7 +109,15 @@ public final class LiveSession {
         }
         var check = speechCheck(input)
         if vetoedBeforeDecode(&check) { return assembler.flushPending() }
-        let segments = try await transcribe(input, activity: activity, using: wk)
+        var segments = try await transcribe(input, activity: activity, using: wk)
+        if tuning.vetoRetryEmpty, var c = check,
+           Self.isGiveUp(segments.filter { $0.end > lastConfirmedEnd }),
+           c.heardSpeech(from: lastConfirmedEnd)
+        {
+            // Every temperature failed on the tail although the detector
+            // heard speech there: sample once more.
+            segments = try await transcribe(input, activity: activity, using: wk)
+        }
         let remaining = confirmableUnits(segments).filter { $0.end > lastConfirmedEnd }
         var text = remaining.map { $0.text }.joined()
 
@@ -145,6 +153,13 @@ public final class LiveSession {
             avgLogprob: Transcriber.meanLogprob(segments.map(Transcriber.stat)),
             tuning: tuning
         )
+    }
+
+    /// Whether a decode ended in WhisperKit giving up: no text, and at
+    /// least one window needed a temperature fallback.
+    static func isGiveUp(_ segments: [TranscriptionSegment]) -> Bool {
+        segments.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && segments.contains { $0.temperature > 0 }
     }
 
     /// Recover text held back for a possible cross-chunk replacement when the

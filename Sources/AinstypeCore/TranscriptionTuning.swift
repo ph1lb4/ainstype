@@ -74,6 +74,10 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
     /// Drop subtitle credits and sound annotations even when the detector
     /// heard speech (they are never dictation).
     public var vetoCreditsAlways = true
+    /// When every temperature fails and WhisperKit returns nothing although
+    /// the speech detector heard speech, decode once more (fallback
+    /// sampling is random, so a second try often succeeds).
+    public var vetoRetryEmpty = false
     /// When detection lands outside the allowed languages, also decode in
     /// each allowed language and keep whichever decode has the best mean
     /// avg logprob (the first decode included).
@@ -131,6 +135,17 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         case "veto-lang":
             var t = TranscriptionTuning.veto
             t.name = name
+            t.languageRetry = true
+            return t
+        case "veto-retry":
+            var t = TranscriptionTuning.veto
+            t.name = name
+            t.vetoRetryEmpty = true
+            return t
+        case "veto-retry-lang":
+            var t = TranscriptionTuning.veto
+            t.name = name
+            t.vetoRetryEmpty = true
             t.languageRetry = true
             return t
         case "veto-trim":

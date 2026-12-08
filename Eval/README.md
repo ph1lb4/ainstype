@@ -175,8 +175,9 @@ its own, all clips:
 python3 -I Eval/report.py Eval/results/raw/vox.jsonl --split all
 ```
 
-Latest results: `Eval/results/test-1.1.1-report.md` and
-`Eval/results/realspeech-1.1.1-report.md`.
+Latest results: `Eval/results/veto-1.1.1-report.md` (what ships, gate
+tables), `Eval/results/test-1.1.1-report.md` and
+`Eval/results/realspeech-1.1.1-report.md` (`improved`).
 
 Live mode is replayed in real time, so a full run takes a while. Close other
 heavy apps so latency numbers are not skewed.

@@ -48,7 +48,7 @@ The pipeline flows: **hotkey → record → transcribe → dictionary replacemen
 Config dir: `~/.config/ainstype/`.
 
 Files:
-- `config.toml` — User overrides (hotkey, language, `languages` (e.g. `["de", "en"]`: limits auto-detection), `recording.input_device`, `clipboard_hold_seconds`, `transcription.hallucination_filter` (default on; `false` restores the 0.8 transcription behaviour), `transcription.tuning` (`"veto"` default, `"improved"`, `"baseline"`))
+- `config.toml` — User overrides (hotkey, language, `languages` (e.g. `["de", "en"]`: limits auto-detection), `recording.input_device`, `clipboard_hold_seconds`, `transcription.hallucination_filter` (default on; `false` restores the 0.8 transcription behaviour), `transcription.tuning` (`"veto"` default; `"veto-retry"`, `"veto-lang"`, `"improved"`, `"baseline"`: see `TranscriptionTuning.named`))
 - `dictionary.toml` — Custom terms for Whisper biasing + spoken→written replacements
 - `model_state.json` — Cached WhisperKit model path and ANE specialization state
 

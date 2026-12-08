@@ -182,6 +182,19 @@ public final class Transcriber: @unchecked Sendable {
                 }
                 results = best.0
             }
+            if tuning.vetoRetryEmpty,
+               results.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               results.flatMap(\.segments).contains(where: { $0.temperature > 0 }),
+               speech.heardSpeech()
+            {
+                // Every temperature failed and WhisperKit gave up with nothing,
+                // although the detector heard speech: sample once more.
+                let retryStart = CFAbsoluteTimeGetCurrent()
+                let retry = try await wk.transcribe(audioArray: input, decodeOptions: options)
+                outcome.decodeSeconds += CFAbsoluteTimeGetCurrent() - retryStart
+                outcome.decodes += 1
+                if !retry.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { results = retry }
+            }
             outcome.language = results.first?.language
             outcome.segments = results.flatMap { $0.segments }.map(Self.stat)
             outcome.text = results.map { $0.text }.joined(separator: " ")
