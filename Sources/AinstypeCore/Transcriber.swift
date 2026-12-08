@@ -71,6 +71,12 @@ public final class Transcriber: @unchecked Sendable {
 
     public var currentWhisperKit: WhisperKit? { whisperKit() }
 
+    /// Dictionary terms as prompt tokens for the loaded model, or nil.
+    public func promptTokens(for dictionary: DictionaryManager) -> [Int]? {
+        guard let tokenizer = whisperKit()?.tokenizer else { return nil }
+        return PromptBuilder.tokens(for: dictionary.allTerms) { tokenizer.encode(text: $0) }
+    }
+
     public enum TranscriberError: Error, LocalizedError {
         case modelNotReady
         public var errorDescription: String? {
@@ -126,7 +132,8 @@ public final class Transcriber: @unchecked Sendable {
                 && activity.passes(tuning.voiced)
             guard outcome.gatePassed else { return outcome }
 
-            let input = Self.trimmed(audio, activity: activity, settings: settings)
+            let tail = VoiceActivity(audio, sampleRate: settings.sampleRate, params: tuning.tailVoiced)
+            let input = Self.trimmed(audio, activity: tail, settings: settings)
             var decoded = try await decode(input, using: wk, settings: settings, language: settings.language)
             if settings.language == nil, let lang = decoded.language,
                !settings.languages.isEmpty, !settings.languages.contains(lang)
@@ -157,10 +164,17 @@ public final class Transcriber: @unchecked Sendable {
     // MARK: - Shared helpers (also used by LiveSession)
 
     /// Audio cut `tuning.trailingPadSeconds` after the last voiced frame.
+    ///
+    /// WhisperKit never starts decoding in the last `windowClipTime` (1 s) of
+    /// the input, so a short clip cut tight would decode to nothing. The cut
+    /// audio is followed by that much digital silence. That changes nothing
+    /// Whisper hears: it zero-pads every input to 30 s anyway.
     static func trimmed(_ audio: [Float], activity: VoiceActivity, settings: TranscriptionSettings) -> [Float] {
         guard let pad = settings.tuning.trailingPadSeconds, let end = activity.lastVoicedEnd else { return audio }
         let cut = Int((end + pad) * settings.sampleRate)
-        return cut < audio.count ? Array(audio[..<cut]) : audio
+        guard cut < audio.count else { return audio }
+        let guardSamples = Int(DecodingOptions().windowClipTime * settings.sampleRate)
+        return Array(audio[..<cut]) + [Float](repeating: 0, count: min(guardSamples, audio.count - cut))
     }
 
     /// One WhisperKit pass over `samples` with the improved options.

@@ -16,7 +16,7 @@ struct TranscriptionConfig {
     var model: String = "openai_whisper-large-v3-v20240930_turbo_632MB"
     /// Gate, trimming and hallucination filters. Off = the 0.8 behaviour, as
     /// a kill switch in case quiet real speech ever gets suppressed.
-    var hallucinationFilter: Bool = false
+    var hallucinationFilter: Bool = true
 }
 
 struct Config {
@@ -191,12 +191,12 @@ struct Config {
 
 extension Config {
     /// The transcription settings this config asks for.
-    func transcriptionSettings(dictionary: DictionaryManager) -> TranscriptionSettings {
+    func transcriptionSettings(promptTokens: [Int]?) -> TranscriptionSettings {
         TranscriptionSettings(
             language: language,
             languages: languages,
             tuning: transcription.hallucinationFilter ? .improved : .baseline,
-            promptTokens: nil,
+            promptTokens: promptTokens,
             liveMode: liveMode,
             sampleRate: Float(recording.sampleRate)
         )

@@ -111,12 +111,16 @@ public final class LiveSession {
             return AudioGate.shouldTranscribe(samples, sampleRate: settings.sampleRate) ? (samples, nil) : nil
         case .voiced:
             guard Float(samples.count) >= AudioGate.minimumDuration * settings.sampleRate else { return nil }
+            // The session must hold something speech-like (strict gate)...
             let activity = VoiceActivity(samples, sampleRate: settings.sampleRate, params: tuning.voiced)
-            // Only new audio matters: a silent tail after confirmed speech must
-            // not be decoded on its own.
-            let from = tuning.liveRegionGate ? lastConfirmedEnd : 0
-            guard activity.passes(tuning.voiced, from: from) else { return nil }
-            return (Transcriber.trimmed(samples, activity: activity, settings: settings), activity)
+            guard activity.passes(tuning.voiced) else { return nil }
+            // ...and the audio after the last confirmed point must not be just a
+            // silent tail (decoded on its own, that is where "Thank you." came
+            // from). Checked with the permissive tail gate so a quiet last word
+            // is never skipped.
+            let tail = VoiceActivity(samples, sampleRate: settings.sampleRate, params: tuning.tailVoiced)
+            if tuning.liveRegionGate, !tail.passes(tuning.tailVoiced, from: lastConfirmedEnd) { return nil }
+            return (Transcriber.trimmed(samples, activity: tail, settings: settings), activity)
         }
     }
 
@@ -139,7 +143,15 @@ public final class LiveSession {
     /// Decode audio after the last confirmed point (timestamps stay absolute
     /// from the start of `samples`), drop failed-fallback segments, and pin
     /// the language once there is enough speech to trust detection.
-    private func transcribe(_ samples: [Float], activity: VoiceActivity?, using wk: WhisperKit) async throws -> [TranscriptionSegment] {
+    private func transcribe(_ input: [Float], activity: VoiceActivity?, using wk: WhisperKit) async throws -> [TranscriptionSegment] {
+        var samples = input
+        if tuning.gate == .voiced {
+            // WhisperKit skips a clip that starts within `windowClipTime` (1 s)
+            // of the end, which silently dropped a short last word on release.
+            // Zero padding is free: Whisper pads every window to 30 s anyway.
+            let minimum = Int((lastConfirmedEnd + DecodingOptions().windowClipTime + 0.2) * settings.sampleRate)
+            if samples.count < minimum { samples += [Float](repeating: 0, count: minimum - samples.count) }
+        }
         let wordTimestamps = settings.liveMode == .word
         var language = settings.language ?? pinnedLanguage
         var decoded = try await transcriber.decode(

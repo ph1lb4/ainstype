@@ -237,7 +237,7 @@ class Pipeline {
             throw PipelineError.modelNotReady
         }
 
-        let outcome = try await transcriber.transcribe(audio, settings: config.transcriptionSettings(dictionary: dictionary))
+        let outcome = try await transcriber.transcribe(audio, settings: config.transcriptionSettings(promptTokens: transcriber.promptTokens(for: dictionary)))
         guard outcome.gatePassed else {
             log("Silence gate: no speech in \(audio.count) samples, skipping")
             return
@@ -284,7 +284,7 @@ class Pipeline {
     func makeLiveSession(config: Config) -> LiveSession {
         LiveSession(
             transcriber: transcriber,
-            settings: config.transcriptionSettings(dictionary: dictionary),
+            settings: config.transcriptionSettings(promptTokens: transcriber.promptTokens(for: dictionary)),
             dictionary: dictionary
         )
     }

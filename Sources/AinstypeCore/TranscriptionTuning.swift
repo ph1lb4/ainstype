@@ -14,6 +14,16 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
     public var name: String
     public var gate: Gate
     public var voiced = VoiceActivity.Params()
+    /// Permissive gate for decisions that can lose real words: where to trim
+    /// trailing silence and whether audio after the last live confirmation is
+    /// worth decoding. Quiet word endings in noise must still count as voiced.
+    public var tailVoiced: VoiceActivity.Params = {
+        var p = VoiceActivity.Params()
+        p.floorMultiplier = 2
+        p.minVoicedSeconds = 0.15
+        p.minRunSeconds = 0.09
+        return p
+    }()
     /// Live mode: gate only the audio after the last confirmed point, so a
     /// silent tail is not decoded on its own (the trailing "Thank you." bug).
     public var liveRegionGate = false
@@ -37,7 +47,7 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
     /// Polite closers survive only if the decode was confident (avg logprob
     /// at least this) and at least `politeMinVoicedSeconds` was voiced.
     public var politeMinLogprob: Float = -0.45
-    public var politeMinVoicedSeconds: Float = 0.3
+    public var politeMinVoicedSeconds: Float = 0
     /// Live mode: detect the language once (after this much voiced audio),
     /// then pin it for the rest of the session. nil = detect on every decode.
     public var pinLanguageAfterVoicedSeconds: Float? = nil
@@ -59,9 +69,9 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         t.trailingPadSeconds = 0.3
         t.temperatureFallbackCount = 1
         t.segmentFilter = true
-        t.maxCharsPerVoicedSecond = 30
+        t.maxCharsPerVoicedSecond = 0 // Off: real fast speech reached 69 chars per voiced second on dev.
         t.blocklist = true
-        t.pinLanguageAfterVoicedSeconds = 1.5
+        t.pinLanguageAfterVoicedSeconds = 3
         t.usePrompt = false // Enabled with WhisperKit 1.1.1, which fixed empty output with promptTokens.
         return t
     }()
@@ -70,6 +80,24 @@ public struct TranscriptionTuning: Codable, Sendable, Equatable {
         switch name {
         case "baseline": return .baseline
         case "improved": return .improved
+        case "improved-raw":
+            // Gate, trim, language and fallback cap only: for calibrating the filters.
+            var t = TranscriptionTuning.improved
+            t.name = name
+            t.segmentFilter = false
+            t.blocklist = false
+            t.maxCharsPerVoicedSecond = 0
+            return t
+        case "improved-notrim":
+            var t = TranscriptionTuning.named("improved-raw")!
+            t.name = name
+            t.trailingPadSeconds = nil
+            return t
+        case "improved-fb5":
+            var t = TranscriptionTuning.named("improved-raw")!
+            t.name = name
+            t.temperatureFallbackCount = 5
+            return t
         default: return nil
         }
     }

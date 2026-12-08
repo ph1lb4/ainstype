@@ -15,7 +15,7 @@ public enum HallucinationFilter {
         "please subscribe", "like and subscribe", "don't forget to subscribe",
         "vielen dank fürs zuschauen", "danke fürs zuschauen", "vielen dank für's zuschauen",
         "danke für's zuschauen", "abonniert den kanal", "♪", "[musik]", "(musik)",
-        "[music]", "(music)", "*musik*",
+        "[music]", "(music)", "*musik*", "ご視聴ありがとうございました", "字幕",
     ]
 
     /// Short closers Whisper emits on silence, but which are also things
@@ -52,6 +52,15 @@ public enum HallucinationFilter {
         return creditFragments.contains { lowered.contains($0) }
     }
 
+    /// Whether `text` consists only of sound annotations like "*Click*",
+    /// "[Musik]" or "(coughing)", which Whisper writes for non-speech audio.
+    public static func isOnlyAnnotation(_ text: String) -> Bool {
+        let stripped = text.replacingOccurrences(
+            of: #"\*[^*]*\*|\[[^\]]*\]|\([^)]*\)|♪"#, with: "", options: .regularExpression
+        )
+        return stripped != text && normalize(stripped).isEmpty
+    }
+
     /// Whether `text` is, in its entirety, a polite closer.
     public static func isPolitePhrase(_ text: String) -> Bool {
         politePhrases.contains(normalize(text))
@@ -66,6 +75,7 @@ public enum HallucinationFilter {
     ) -> String? {
         guard tuning.blocklist else { return nil }
         if containsCredit(text) { return "credit" }
+        if isOnlyAnnotation(text) { return "annotation" }
         if isPolitePhrase(text),
            avgLogprob < tuning.politeMinLogprob || voicedSeconds < tuning.politeMinVoicedSeconds
         {

@@ -12,6 +12,7 @@ A macOS menubar app for speech-to-text. Hold a hotkey, speak, release — your w
 swift build                    # debug build
 swift run                      # run debug build
 swift test                     # unit tests (Tests/AinstypeAppTests)
+swift build -c release --product ainstype-eval   # offline transcription eval, see Eval/README.md
 swift build -c release         # release build
 ./build_app.sh                 # build .app bundle + sign + DMG + notarize
 ```
@@ -20,7 +21,13 @@ swift build -c release         # release build
 
 The pipeline flows: **hotkey → record → transcribe → dictionary replacements → clipboard/paste**.
 
-### Source files (`Sources/AinstypeApp/`)
+### Targets
+
+- `AinstypeCore` (library): everything between captured audio and the text to type, shared by the app and the eval tool. `Transcriber` (batch: gate, decode, filters, returns a `TranscriptOutcome`), `LiveSession` + `LiveTextAssembler` (live mode), `TranscriptionTuning` (`.baseline` = frozen 0.8 behaviour for comparison, `.improved` = what ships), `VoiceActivity` (frame energy gate, trailing-silence trim), `HallucinationFilter` (subtitle credits, sound annotations, weak polite closers), `PromptBuilder` (dictionary terms as Whisper prompt), plus `AudioRecorder`, `AudioGate`, `DictionaryManager`, `Logger`.
+- `AinstypeApp` (executable, product name used by `build_app.sh`): UI, hotkey, clipboard, model loading.
+- `AinstypeEval` (`ainstype-eval`): runs eval clips through the core in batch and simulated live mode, `record` for the user's own clips, `verify-baseline`. Data and per-clip results are gitignored (`Eval/data`, `Eval/results/raw`).
+
+### Source files (`Sources/AinstypeApp/`, some now in `Sources/AinstypeCore/`)
 
 - `App.swift` — `@main` entry point, `NSApplicationDelegate`, sleep/wake handling.
 - `StatusMenuController.swift` — `NSStatusItem` menu bar UI, state machine (setup/downloading/loading/idle/recording/processing), first-run setup dialog, Start at Login toggle, Copy Latest. Surfaces all failures through `RecoveryBubble`.
@@ -28,7 +35,7 @@ The pipeline flows: **hotkey → record → transcribe → dictionary replacemen
 - `AudioRecorder.swift` — input-only CoreAudio HAL unit capture (`InputCapture`; opens only the selected input device, never the output device), outputs 16kHz mono Float32 array. Pins the capture device (`InputDeviceSelection`; defaults to system default, user can pick "builtin") via CoreAudio so recording needn't force Bluetooth headphones into the low-quality call profile; `AudioDevices` enumerates input devices for the Settings picker.
 - `Pipeline.swift` — Orchestrates: WhisperKit transcribe → dictionary replacements → `Clipboard.typeText` (direct accessibility insert, clipboard untouched; ⌘V paste only as fallback, with the full clipboard restored). The clipboard hold applies to the finished text here; in live mode `StatusMenuController` applies it to the finished transcript on release (never per chunk — that trampled the user's clipboard mid-dictation). Two-phase warmUp: fast GPU load (~5-10s), then background ANE specialization.
 - `ModelState.swift` — Persists downloaded model path and ANE specialization state to `~/.config/ainstype/model_state.json`.
-- `Dictionary.swift` — Reads `dictionary.toml`, applies spoken→written replacements. (Whisper initial-prompt biasing was removed: WhisperKit 0.17.0–1.0.0 returns empty transcriptions when `promptTokens` is set; the `[terms]` TOML section is preserved on save for the Python CLI.)
+- `Dictionary.swift` — Reads `dictionary.toml`, applies spoken→written replacements. `[terms]` words/names feed the Whisper prompt via `PromptBuilder` (capped at 40 tokens). WhisperKit 0.17.0 to 1.0.0 returned empty transcriptions when `promptTokens` was set; fixed upstream in 1.1.0, so the package now requires 1.1.1+.
 - `Clipboard.swift` — `NSPasteboard` + `CGEvent` Cmd+V paste (no osascript). Requires Accessibility permission. `RestoreLedger` handles restoring the user's clipboard after a synthetic paste; `copyAndHold` implements the `clipboard_hold_seconds` setting and `copyPinned` leaves text on the clipboard for good (cancelling any pending restore). `FocusSnapshot`/`PasteOutcome` verify delivery: a posted ⌘V returns nothing, so the focused element's character count and caret are compared before/after (never its text — privacy). `.failed` is deliberately conservative (no focused element, or a non-text target that didn't change) so editors that don't update those attributes don't produce false failures.
 - `RecoveryBubble.swift` — Non-activating floating panel shown bottom-center when a transcription can't be delivered (paste/insert failed, transcription errored) or on "Copy Latest". Shows the text with a Copy button, auto-dismisses after 6s (hard cap 20s, hover suspends the countdown), never steals keyboard focus so ⌘V still goes to the user's app. Timers run in `.common` run loop modes so an open menu can't stall them. Replaces the previous `UNUserNotification` error path.
 - `Config.swift` — TOMLKit-based config, reads `~/.config/ainstype/` files.
@@ -41,7 +48,7 @@ The pipeline flows: **hotkey → record → transcribe → dictionary replacemen
 Config dir: `~/.config/ainstype/`.
 
 Files:
-- `config.toml` — User overrides (hotkey, language, `recording.input_device`, `clipboard_hold_seconds`)
+- `config.toml` — User overrides (hotkey, language, `languages` (e.g. `["de", "en"]`: limits auto-detection), `recording.input_device`, `clipboard_hold_seconds`, `transcription.hallucination_filter` (default on; `false` restores the 0.8 transcription behaviour))
 - `dictionary.toml` — Custom terms for Whisper biasing + spoken→written replacements
 - `model_state.json` — Cached WhisperKit model path and ANE specialization state
 

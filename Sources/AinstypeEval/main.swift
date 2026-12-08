@@ -127,6 +127,7 @@ struct Row: Codable {
     /// Live only: simulated time from press to the first typed text.
     var firstTextSeconds: Double?
     var fallbackSegments: Int
+    var segments: [SegmentStat]?
     var model: String
     var gitSHA: String
 }
@@ -162,11 +163,6 @@ func loadWhisperKit(model: String, modelDir: String?) async throws -> WhisperKit
     )
 }
 
-func promptTokens(for dictionary: DictionaryManager, whisperKit: WhisperKit) -> [Int]? {
-    guard let tokenizer = whisperKit.tokenizer else { return nil }
-    return PromptBuilder.tokens(for: dictionary.allTerms, encode: { tokenizer.encode(text: $0) })
-}
-
 func runEval(_ args: Args) async throws {
     let manifestPath = args["manifest"] ?? evalRoot.appendingPathComponent("manifest.jsonl").path
     let variants = (args["variants"] ?? "baseline,improved").split(separator: ",").map(String.init)
@@ -175,6 +171,7 @@ func runEval(_ args: Args) async throws {
     let splitFilter = args["split"] ?? "all"
     let categories = args["categories"].map { Set($0.split(separator: ",").map(String.init)) }
     let liveCategories = args["live-categories"].map { Set($0.split(separator: ",").map(String.init)) }
+    let liveMaxSeconds = args["live-max-seconds"].flatMap(Double.init) ?? .infinity
     let liveSources = args["live-sources"].map { $0.split(separator: ",").map(String.init) }
     let limit = args["limit"].flatMap(Int.init)
     let outPath = args["out"] ?? evalRoot.appendingPathComponent("results/raw/run.jsonl").path
@@ -194,7 +191,7 @@ func runEval(_ args: Args) async throws {
     let wk = try await loadWhisperKit(model: model, modelDir: args["model-dir"])
     let transcriber = Transcriber { wk }
     let dictionary = DictionaryManager(path: evalRoot.appendingPathComponent("dictionary.toml"))
-    let tokens = promptTokens(for: dictionary, whisperKit: wk)
+    let tokens = transcriber.promptTokens(for: dictionary)
     let sha = gitSHA()
 
     try FileManager.default.createDirectory(
@@ -235,7 +232,8 @@ func runEval(_ args: Args) async throws {
         let audioSeconds = Double(audio.count) / 16000
         for mode in modes {
             if mode == "live", let liveCategories, !liveCategories.contains(clip.category) { continue }
-            if mode == "live", let liveSources, !liveSources.contains(where: { clip.source.hasPrefix($0) }) { continue }
+            if mode == "live", audioSeconds > liveMaxSeconds { continue }
+            if mode == "live", let liveSources, !liveSources.contains(where: { clip.source == $0 || clip.source.hasPrefix($0 + ":") }) { continue }
             // Interleave variants per clip so drift (thermal, caches) hits all equally.
             for tuning in tunings {
                 var row = Row(
@@ -243,7 +241,7 @@ func runEval(_ args: Args) async throws {
                     source: clip.source, variant: tuning.name, mode: mode, reference: clip.reference,
                     hypothesis: "", audioSeconds: audioSeconds, gatePassed: false, voicedSeconds: 0,
                     dropReason: nil, language: nil, decodes: 0, decodeSeconds: 0, latencySeconds: 0,
-                    firstTextSeconds: nil, fallbackSegments: 0, model: model, gitSHA: sha
+                    firstTextSeconds: nil, fallbackSegments: 0, segments: nil, model: model, gitSHA: sha
                 )
                 let s = settings(tuning)
                 if mode == "batch" {
@@ -258,6 +256,7 @@ func runEval(_ args: Args) async throws {
                     row.decodes = outcome.decodes
                     row.decodeSeconds = outcome.decodeSeconds
                     row.fallbackSegments = outcome.segments.filter { $0.temperature > 0 }.count
+                    row.segments = outcome.segments
                 } else {
                     try await simulateLive(audio: audio, transcriber: transcriber, settings: s, dictionary: dictionary, row: &row)
                 }
@@ -310,6 +309,48 @@ func simulateLive(
     row.language = session.pinnedLanguage
     row.decodes = session.decodeCount
     row.decodeSeconds = session.decodeSeconds
+}
+
+// MARK: - Gate calibration
+
+/// Voiced-duration statistics for a grid of gate parameters, per clip, so
+/// thresholds can be tuned on the dev split without running the model.
+func vadStats(_ args: Args) throws {
+    let clips = loadManifest(args["manifest"] ?? evalRoot.appendingPathComponent("manifest.jsonl").path)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    for clip in clips {
+        let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: dataRoot.appendingPathComponent(clip.path).path)
+        var grid: [String: [Float]] = [:]
+        for multiplier: Float in [2, 3, 4, 6] {
+            for floor: Float in [0.002, 0.004, 0.006, 0.01] {
+                var p = VoiceActivity.Params()
+                p.floorMultiplier = multiplier
+                p.absoluteFloor = floor
+                let a = VoiceActivity(audio, sampleRate: 16000, params: p)
+                grid["\(multiplier)/\(floor)"] = [a.voicedSeconds(), a.longestRunSeconds()]
+            }
+        }
+        let row: [String: AnyCodable] = [
+            "id": .s(clip.id), "category": .s(clip.category), "source": .s(clip.source),
+            "seconds": .f(Float(audio.count) / 16000), "peakGate": .b(AudioGate.shouldTranscribe(audio, sampleRate: 16000)),
+            "grid": .g(grid),
+        ]
+        print(String(data: try encoder.encode(row), encoding: .utf8)!)
+    }
+}
+
+enum AnyCodable: Encodable {
+    case s(String), f(Float), b(Bool), g([String: [Float]])
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .s(let v): try c.encode(v)
+        case .f(let v): try c.encode(v)
+        case .b(let v): try c.encode(v)
+        case .g(let v): try c.encode(v)
+        }
+    }
 }
 
 // MARK: - Baseline check
@@ -430,6 +471,8 @@ let args = Args(CommandLine.arguments)
 switch args.command {
 case "run":
     do { try await runEval(args) } catch { fail("Eval failed: \(error)") }
+case "vad-stats":
+    do { try vadStats(args) } catch { fail("vad-stats failed: \(error)") }
 case "verify-baseline":
     do { try await verifyBaseline(args) } catch { fail("Verify failed: \(error)") }
 case "record":
@@ -437,7 +480,7 @@ case "record":
 default:
     print("""
     ainstype-eval run [--variants baseline,improved] [--modes batch,live] [--split dev|test|all]
-                      [--categories a,b] [--live-categories a,b] [--live-sources fleurs,tts] [--model NAME] [--model-dir DIR]
+                      [--categories a,b] [--live-categories a,b] [--live-sources fleurs,tts] [--live-max-seconds 12] [--model NAME] [--model-dir DIR]
                       [--languages de,en] [--limit N] [--out Eval/results/raw/run.jsonl]
     ainstype-eval record --category de|en|mixed|short|nonspeech [--count N] [--device builtin]
     Run from the repository root.

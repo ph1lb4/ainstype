@@ -48,6 +48,20 @@ def to_wav(src, dst, filters=None):
     ff(*args, "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le", str(dst))
 
 
+def mean_volume(src):
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(src), "-af", "volumedetect", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    return float(out.split("mean_volume:")[1].split("dB")[0])
+
+
+def normalized(src, dst, target_db=-24.0):
+    """Many FLEURS recordings peak below -45 dBFS. A dictation mic (with
+    macOS input gain) never delivers speech that quiet, so bring every
+    recording to a typical level first; quiet speech is covered by the
+    -20 dB copies."""
+    to_wav(src, dst, f"volume={target_db - mean_volume(src):.1f}dB")
+
+
 def noise(dst, seconds, color, dbfs):
     """Stationary noise at roughly `dbfs` RMS."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -67,8 +81,8 @@ def with_room(src, dst, lead=0.3, tail=0.5, room_db=-62, gain_db=0.0, snr_noise=
     pad = (f"[0:a]aresample={SR},aformat=channel_layouts=mono,volume={gain_db}dB,"
            f"adelay={int(lead * 1000)},apad=pad_dur={tail}[s];")
     if snr_noise is not None:
-        # Measure speech level roughly: FLEURS/TTS sit near -23 dBFS RMS.
-        room_amp = 10 ** ((-23 + gain_db - snr_noise) / 20) * 1.7
+        # Speech level: normalized FLEURS sits at -24 dBFS mean (incl. pauses).
+        room_amp = 10 ** ((-24 + gain_db - snr_noise) / 20) * 1.7
     graph = pad + (f"anoisesrc=r={SR}:color=pink:amplitude={room_amp:.6f}:seed={seed(dst)}[n];"
                    "[s][n]amix=inputs=2:duration=first:normalize=0[out]")
     ff("-i", str(src), "-filter_complex", graph, "-map", "[out]", "-ac", "1", "-ar", str(SR),
@@ -84,6 +98,7 @@ def add(cid, path, category, lang, reference, source):
 
 
 jobs = []
+later = []  # jobs that read another job's output
 
 
 def job(fn, *a, **k):
@@ -113,16 +128,16 @@ def fleurs(lang, code, count=100):
     for i, (fname, r) in enumerate(sorted(wanted.items())):
         cid = f"fleurs-{lang}-{r[0]}"
         dst = DATA / f"fleurs/{lang}/{r[0]}.wav"
-        job(to_wav, raw / fname, dst)
+        job(normalized, raw / fname, dst)
         add(cid, dst, lang, lang, r[2], "fleurs")
         # Augmented copies of every third sentence: quiet (far from the mic)
         # and noisy (10 dB SNR).
         if i % 3 == 0:
             q = DATA / f"fleurs_aug/{lang}/{r[0]}-quiet.wav"
-            job(with_room, raw / fname, q, 0.3, 0.5, -62, -20.0)
+            later.append((with_room, (dst, q, 0.3, 0.5, -62, -20.0), {}))  # 0.3, 0.5, -62, -20.0)
             add(cid + "-quiet", q, lang, lang, r[2], "fleurs_quiet")
             n = DATA / f"fleurs_aug/{lang}/{r[0]}-snr10.wav"
-            job(with_room, raw / fname, n, 0.3, 0.5, -62, 0.0, 10)
+            later.append((with_room, (dst, n, 0.3, 0.5, -62, 0.0, 10), {}))  # 0.3, 0.5, -62, 0.0, 10)
             add(cid + "-snr10", n, lang, lang, r[2], "fleurs_snr10")
 
 
@@ -298,9 +313,10 @@ def main():
     synthetic()
     tts_all()
     with ThreadPoolExecutor(max_workers=os.cpu_count()) as ex:
-        futures = [ex.submit(fn, *a, **k) for fn, a, k in jobs]
-        for f in futures:
-            f.result()
+        for batch in (jobs, later):
+            futures = [ex.submit(fn, *a, **k) for fn, a, k in batch]
+            for f in futures:
+                f.result()
     with open(ROOT / "manifest.jsonl", "w", encoding="utf-8") as f:
         for m in manifest:
             f.write(json.dumps(m, ensure_ascii=False) + "\n")

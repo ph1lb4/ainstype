@@ -11,14 +11,14 @@ public struct VoiceActivity: Sendable {
         /// A frame is never voiced below this RMS (~-48 dBFS), however quiet the room.
         public var absoluteFloor: Float = 0.004
         /// A frame is voiced when its RMS is at least this multiple of the noise floor.
-        public var floorMultiplier: Float = 3
+        public var floorMultiplier: Float = 4
         /// Noise floor = this percentile of frame RMS values in the buffer.
         public var floorPercentile: Float = 0.1
         /// Minimum total voiced time for a buffer (or region) to be transcribed.
         public var minVoicedSeconds: Float = 0.25
         /// Minimum longest run of consecutive voiced frames. Rejects isolated
         /// clicks and taps, which are loud but only a frame or two long.
-        public var minRunSeconds: Float = 0.12
+        public var minRunSeconds: Float = 0.15
 
         public init() {}
     }
