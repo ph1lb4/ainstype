@@ -62,8 +62,12 @@ public enum HallucinationFilter {
     }
 
     /// Whether `text` is, in its entirety, a polite closer.
+    /// Repeats count too ("Vielen Dank. Vielen Dank.").
     public static func isPolitePhrase(_ text: String) -> Bool {
-        politePhrases.contains(normalize(text))
+        let parts = text.split(whereSeparator: { ".!?".contains($0) })
+            .map { normalize(String($0)) }
+            .filter { !$0.isEmpty }
+        return !parts.isEmpty && parts.allSatisfy { politePhrases.contains($0) }
     }
 
     /// Returns the reason `text` should be dropped, or nil to keep it.

@@ -55,11 +55,13 @@ public final class LiveSession {
         let units = confirmableUnits(segments)
         let newlyConfirmed = units.filter { $0.end > lastConfirmedEnd && $0.end <= confirmBefore }
         guard let last = newlyConfirmed.last else { return nil }
+        let previousEnd = lastConfirmedEnd
         lastConfirmedEnd = last.end
 
         let text = newlyConfirmed.map { $0.text }.joined()
-        if tuning.blocklist, HallucinationFilter.containsCredit(text) {
-            lastDropReason = "credit"
+        let chunkSegments = segments.filter { $0.end > previousEnd && $0.end <= confirmBefore }
+        if let reason = chunkDropReason(text, segments: chunkSegments, activity: activity) {
+            lastDropReason = reason
             return nil
         }
         return assembler.assemble(text)
@@ -76,25 +78,31 @@ public final class LiveSession {
         let remaining = confirmableUnits(segments).filter { $0.end > lastConfirmedEnd }
         var text = remaining.map { $0.text }.joined()
 
-        if tuning.gate == .voiced, !text.isEmpty {
-            let reason: String?
-            if assembler.transcript.isEmpty {
-                // The tail is the whole output: apply every whole-output check.
-                reason = Transcriber.outputDropReason(
-                    text: text.trimmingCharacters(in: .whitespaces),
-                    voicedSeconds: activity?.voicedSeconds() ?? 0,
-                    avgLogprob: Transcriber.meanLogprob(segments.filter { $0.end > lastConfirmedEnd }.map(Transcriber.stat)),
-                    tuning: tuning
-                )
-            } else {
-                reason = tuning.blocklist && HallucinationFilter.containsCredit(text) ? "credit" : nil
-            }
-            if let reason {
-                lastDropReason = reason
-                text = ""
-            }
+        let tailSegments = segments.filter { $0.end > lastConfirmedEnd }
+        if let reason = chunkDropReason(text, segments: tailSegments, activity: activity) {
+            lastDropReason = reason
+            text = ""
         }
         return assembler.assemble(text, flush: true)
+    }
+
+    /// Whether a chunk about to be typed is a likely hallucination. Credits
+    /// and sound annotations are dropped anywhere; the whole-output checks
+    /// (weak polite closers) only while nothing has been typed yet, because
+    /// then this chunk is all the user would get.
+    private func chunkDropReason(_ text: String, segments: [TranscriptionSegment], activity: VoiceActivity?) -> String? {
+        guard tuning.gate == .voiced, tuning.blocklist else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        if HallucinationFilter.containsCredit(trimmed) { return "credit" }
+        if HallucinationFilter.isOnlyAnnotation(trimmed) { return "annotation" }
+        guard assembler.transcript.isEmpty else { return nil }
+        return Transcriber.outputDropReason(
+            text: trimmed,
+            voicedSeconds: activity?.voicedSeconds() ?? 0,
+            avgLogprob: Transcriber.meanLogprob(segments.map(Transcriber.stat)),
+            tuning: tuning
+        )
     }
 
     /// Recover text held back for a possible cross-chunk replacement when the

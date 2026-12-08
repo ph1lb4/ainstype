@@ -92,6 +92,7 @@ final class HallucinationFilterTests: XCTestCase {
 
     func testWeakPolitePhraseDropped() {
         XCTAssertEqual(drop("Thank you.", voiced: 0.4, logprob: -0.9), "polite")
+        XCTAssertEqual(drop("Vielen Dank. Vielen Dank.", voiced: 3, logprob: -0.6), "polite")
         XCTAssertEqual(drop("Vielen Dank.", voiced: 2.9, logprob: -0.58), "polite")
     }
 
