@@ -1,3 +1,4 @@
+import AinstypeCore
 import AppKit
 
 /// Manages the NSStatusItem, menu, and UI state.

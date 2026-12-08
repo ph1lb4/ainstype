@@ -1,3 +1,4 @@
+import AinstypeCore
 import AppKit
 
 /// First-time setup window showing download and optimization progress.

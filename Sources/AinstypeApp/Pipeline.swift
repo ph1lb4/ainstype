@@ -2,6 +2,10 @@ import CoreML
 import Foundation
 import os
 import WhisperKit
+import AinstypeCore
+
+/// Disambiguate from `os.Logger`.
+typealias Logger = AinstypeCore.Logger
 
 /// Orchestrates the full pipeline: transcribe → dictionary → insert.
 class Pipeline {
@@ -9,6 +13,7 @@ class Pipeline {
     fileprivate let whisperKitBox = OSAllocatedUnfairLock<WhisperKit?>(initialState: nil)
     let dictionary: DictionaryManager
     let history = TranscriptionHistory()
+    private(set) lazy var transcriber = Transcriber { [whisperKitBox] in whisperKitBox.withLock { $0 } }
 
     /// Whether a model is available (bundled in app or previously downloaded).
     var hasCachedModel: Bool {
@@ -228,23 +233,20 @@ class Pipeline {
 
     /// Run the full pipeline on recorded audio.
     func processAudio(_ audio: [Float], config: Config) async throws {
-        guard let wk = whisperKitBox.withLock({ $0 }) else {
+        guard whisperKitBox.withLock({ $0 }) != nil else {
             throw PipelineError.modelNotReady
         }
 
-        // Whisper hallucinates on silence — don't paste "Thank you." for a
-        // stray hotkey tap.
-        guard AudioGate.shouldTranscribe(audio, sampleRate: Float(config.recording.sampleRate)) else {
-            log("Silence gate: no speech energy in \(audio.count) samples, skipping")
+        let outcome = try await transcriber.transcribe(audio, settings: config.transcriptionSettings(dictionary: dictionary))
+        guard outcome.gatePassed else {
+            log("Silence gate: no speech in \(audio.count) samples, skipping")
             return
         }
-
-        let options = Pipeline.makeDecodingOptions(language: config.language)
-
-        log("Transcribing \(audio.count) samples...")
-        let results = try await wk.transcribe(audioArray: audio, decodeOptions: options)
-        let rawText = results.map { $0.text }.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-
+        if let reason = outcome.dropReason {
+            log("Dropped likely hallucination (\(reason))")
+            return
+        }
+        let rawText = outcome.text
         guard !rawText.isEmpty else {
             log("No speech detected")
             return
@@ -280,23 +282,11 @@ class Pipeline {
     /// Create a streaming session for live transcription, sharing this pipeline's
     /// loaded WhisperKit instance and dictionary.
     func makeLiveSession(config: Config) -> LiveSession {
-        LiveSession(pipeline: self, config: config)
-    }
-
-    /// Base decoding options shared by batch and live transcription. When no
-    /// language is configured, language detection must be requested explicitly:
-    /// WhisperKit's prefill otherwise silently falls back to English.
-    ///
-    /// NOTE: dictionary-term biasing via `options.promptTokens` is deliberately
-    /// NOT wired up. WhisperKit's decoder emits an empty transcription whenever
-    /// promptTokens is set (any content, any language setting — reproduced with
-    /// synthesized speech that decodes perfectly without a prompt). Verified
-    /// broken in 0.17.0, 0.18.0 AND 1.0.0, so the initial-prompt feature is
-    /// blocked until fixed upstream.
-    static func makeDecodingOptions(language: String?) -> DecodingOptions {
-        var options = DecodingOptions(language: language, temperature: 0)
-        options.detectLanguage = (language == nil)
-        return options
+        LiveSession(
+            transcriber: transcriber,
+            settings: config.transcriptionSettings(dictionary: dictionary),
+            dictionary: dictionary
+        )
     }
 
     enum PipelineError: Error, LocalizedError {
@@ -312,213 +302,3 @@ class Pipeline {
     }
 }
 
-/// Stateful streaming transcription for live mode.
-///
-/// Mirrors WhisperKit's `AudioStreamTranscriber` confirmation strategy: the
-/// growing audio buffer is re-transcribed periodically and split into
-/// "confirmed" segments (stable, older audio) and an "unconfirmed" tail that may
-/// still be revised. Only confirmed text is emitted while recording; the tail is
-/// emitted by `finish()` on release.
-final class LiveSession {
-    private let pipeline: Pipeline
-    private let config: Config
-    private let sampleRate: Float
-    private let assembler: LiveTextAssembler
-    /// Audio newer than this many seconds (from the end of the buffer) is left
-    /// unconfirmed, since Whisper may still revise the most recent words. Kept
-    /// small: with word-level confirmation this is the main knob on how quickly
-    /// spoken words surface, so it trades latency against last-word stability.
-    private let confirmationMargin: Float = 1.0
-
-    private var lastConfirmedEnd: Float = 0
-
-    /// Full text emitted so far this session (confirmed chunks + final tail),
-    /// for recovery via the history window if inserting failed.
-    var transcript: String { assembler.transcript }
-
-    init(pipeline: Pipeline, config: Config) {
-        self.pipeline = pipeline
-        self.config = config
-        self.sampleRate = Float(config.recording.sampleRate)
-        self.assembler = LiveTextAssembler(dictionary: pipeline.dictionary)
-    }
-
-    /// Transcribe the accumulated buffer and return newly-confirmed text
-    /// (dictionary replacements applied), or nil if nothing was newly confirmed.
-    func ingest(_ samples: [Float]) async throws -> String? {
-        guard let wk = pipeline.whisperKitBox.withLock({ $0 }) else { return nil }
-        guard AudioGate.shouldTranscribe(samples, sampleRate: sampleRate) else { return nil }
-
-        // Confirm only audio older than the margin; need new confirmable audio first.
-        let totalSeconds = Float(samples.count) / sampleRate
-        let confirmBefore = totalSeconds - confirmationMargin
-        guard confirmBefore > lastConfirmedEnd else { return nil }
-
-        let units = confirmableUnits(try await transcribe(samples, using: wk))
-        let newlyConfirmed = units.filter { $0.end > lastConfirmedEnd && $0.end <= confirmBefore }
-        guard let last = newlyConfirmed.last else { return nil }
-        lastConfirmedEnd = last.end
-
-        return assembler.assemble(newlyConfirmed.map { $0.text }.joined())
-    }
-
-    /// Final pass after recording stops: emit everything remaining after the last
-    /// confirmed point (the unconfirmed tail), plus any held-back words.
-    func finish(_ samples: [Float]) async throws -> String? {
-        guard let wk = pipeline.whisperKitBox.withLock({ $0 }),
-              AudioGate.shouldTranscribe(samples, sampleRate: sampleRate)
-        else {
-            Logger.log("Live finish: skipping final decode (model unavailable or silence gate)")
-            return assembler.flushPending()
-        }
-        let units = confirmableUnits(try await transcribe(samples, using: wk))
-        let remaining = units.filter { $0.end > lastConfirmedEnd }
-        return assembler.assemble(remaining.map { $0.text }.joined(), flush: true)
-    }
-
-    /// Recover text held back for a possible cross-chunk replacement when the
-    /// final pass failed — held words must not be silently dropped.
-    func flushPending() -> String? {
-        assembler.flushPending()
-    }
-
-    /// The text units we can confirm independently, each tagged with the audio
-    /// time it ends at. In `.sentence` mode (the default) each whole segment is
-    /// one unit, so text lands in natural phrase-sized chunks. In `.word` mode
-    /// each word is a unit (when the model returns word-level timestamps), so
-    /// text surfaces mid-sentence without waiting for Whisper to close a segment
-    /// at a pause — snappier, but it commits in rapid word bursts.
-    private struct Unit { let text: String; let end: Float }
-    private func confirmableUnits(_ segments: [TranscriptionSegment]) -> [Unit] {
-        segments.flatMap { segment -> [Unit] in
-            if config.liveMode == .word, let words = segment.words, !words.isEmpty {
-                return words.map { Unit(text: $0.word, end: $0.end) }
-            }
-            return [Unit(text: segment.text, end: segment.end)]
-        }
-    }
-
-    private func transcribe(_ samples: [Float], using wk: WhisperKit) async throws -> [TranscriptionSegment] {
-        var options = Pipeline.makeDecodingOptions(language: config.language)
-        // Decode clean word text (no <|...|> special/timestamp tokens in segment text).
-        options.skipSpecialTokens = true
-        // Word-level timestamps are only needed (and only worth their extra
-        // compute) when confirming word-by-word.
-        options.wordTimestamps = config.liveMode == .word
-        // Only decode audio after the last confirmed point; segment and word
-        // timestamps remain absolute from the start of `samples`.
-        options.clipTimestamps = [lastConfirmedEnd]
-        let results = try await wk.transcribe(audioArray: samples, decodeOptions: options)
-        return results.flatMap { $0.segments }
-    }
-
-}
-
-/// Turns newly-confirmed raw Whisper text into the exact string to type,
-/// independent of audio state so it can be unit tested. Handles: dropping the
-/// first chunk's leading space, dropping a decode-boundary duplicate word,
-/// holding back trailing words that may start a multi-word replacement phrase,
-/// applying dictionary replacements, and accumulating the session transcript.
-final class LiveTextAssembler {
-    private static let openingOrJoiningPunctuation: Set<Character> = [
-        "(", "[", "{", "\u{2018}", "\u{201C}", "-", "\u{2013}", "\u{2014}", "/",
-    ]
-    private static let attachingPunctuation: Set<Character> = [
-        ".", ",", "!", "?", ";", ":", "%", "\u{2026}",
-        ")", "]", "}", "'", "\u{2019}", "-", "\u{2013}", "\u{2014}",
-    ]
-
-    private let dictionary: DictionaryManager
-    private var hasEmitted = false
-    /// The last confirmed word (normalized), used to drop an accidental repeat
-    /// when a decode boundary re-transcribes the word it was clipped on (the
-    /// `correctlycorrectly` / `whichwhich` artifact).
-    private var lastWord = ""
-    /// Confirmed text withheld from emission because it could be the start of a
-    /// multi-word replacement phrase; prepended to the next chunk.
-    private var pendingHold = ""
-    /// Full text emitted so far (confirmed chunks + final tail), for recovery
-    /// via the history window if inserting failed.
-    private(set) var transcript = ""
-
-    init(dictionary: DictionaryManager) {
-        self.dictionary = dictionary
-    }
-
-    /// Prepare a newly-confirmed chunk for insertion. Whisper usually prefixes
-    /// words/segments with a leading space, but a decode that starts at
-    /// `clipTimestamps` is also allowed to return text without one. Normalize the
-    /// boundary explicitly so independently decoded chunks can never merge. The
-    /// very first output's leading space is dropped so text doesn't start with a
-    /// space. Returns nil if nothing is left to emit.
-    /// With `flush`, held-back text is emitted too — used for the final tail
-    /// when recording stops.
-    func assemble(_ raw: String, flush: Bool = false) -> String? {
-        var text = raw
-        if !hasEmitted && pendingHold.isEmpty {
-            text = String(text.drop { $0 == " " })
-        } else {
-            text = addMissingBoundarySpace(to: text)
-        }
-        text = dropDuplicateLeadingWord(text)
-
-        let hasNewText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // Nothing new and nothing to flush: leave any held text in place.
-        if !hasNewText && !flush { return nil }
-
-        if hasNewText, let last = text.split(separator: " ").last {
-            lastWord = Self.normalizeWord(String(last))
-        }
-
-        var out = pendingHold + (hasNewText ? text : "")
-        pendingHold = ""
-        if !flush {
-            let (emit, hold) = dictionary.holdbackSplit(out)
-            pendingHold = hold
-            out = emit
-        }
-        guard !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-
-        hasEmitted = true
-        let replaced = dictionary.applyReplacements(out)
-        transcript += replaced
-        return replaced
-    }
-
-    /// Emit whatever is held back without new input — used when a session ends
-    /// on an error path so held words are not silently dropped.
-    func flushPending() -> String? {
-        assemble("", flush: true)
-    }
-
-    /// Add the separator that Whisper sometimes omits at the start of a clipped
-    /// decode. Closing punctuation and contraction suffixes intentionally remain
-    /// attached to the preceding word.
-    private func addMissingBoundarySpace(to text: String) -> String {
-        guard let first = text.first, !first.isWhitespace else { return text }
-
-        let previous = pendingHold.last ?? transcript.last
-        guard let previous, !previous.isWhitespace else { return text }
-
-        guard !Self.openingOrJoiningPunctuation.contains(previous),
-              !Self.attachingPunctuation.contains(first)
-        else { return text }
-        return " " + text
-    }
-
-    /// If `text`'s first word repeats `lastWord`, remove it (keeping the space
-    /// that precedes the following word so separation is preserved).
-    private func dropDuplicateLeadingWord(_ text: String) -> String {
-        guard !lastWord.isEmpty else { return text }
-        let afterSpaces = text.drop { $0 == " " }
-        let firstWord = afterSpaces.prefix { $0 != " " }
-        guard Self.normalizeWord(String(firstWord)) == lastWord else { return text }
-        return String(afterSpaces.dropFirst(firstWord.count))
-    }
-
-    /// Lowercased, with surrounding punctuation stripped, for comparing words
-    /// regardless of trailing periods/commas Whisper may attach.
-    private static func normalizeWord(_ word: String) -> String {
-        word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).lowercased()
-    }
-}

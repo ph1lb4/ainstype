@@ -1,3 +1,4 @@
+import AinstypeCore
 import Foundation
 
 /// Keeps the most recent transcriptions in memory so the user can recover text

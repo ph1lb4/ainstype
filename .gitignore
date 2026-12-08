@@ -17,3 +17,7 @@ dist/
 
 # Sparkle update feed (uploaded to the GitHub release)
 appcast.xml
+
+# Eval audio and per-clip results (never commit: licensed/private audio, transcripts)
+Eval/data/
+Eval/results/raw/

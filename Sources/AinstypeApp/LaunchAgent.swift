@@ -1,3 +1,4 @@
+import AinstypeCore
 import Foundation
 
 /// Manages the LaunchAgent plist for auto-start at login.

@@ -1,3 +1,4 @@
+import AinstypeCore
 import Foundation
 
 /// Persists the downloaded model path so subsequent launches skip network checks.

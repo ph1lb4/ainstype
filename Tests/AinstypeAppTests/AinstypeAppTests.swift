@@ -1,5 +1,6 @@
 import XCTest
 @testable import AinstypeApp
+@testable import AinstypeCore
 
 final class DictionaryTests: XCTestCase {
     /// A manager pointed at a non-existent file keeps the built-in default

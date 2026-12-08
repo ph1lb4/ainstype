@@ -1,3 +1,4 @@
+import AinstypeCore
 import AppKit
 
 /// An on-screen bubble that surfaces a failure the user may need to act on —

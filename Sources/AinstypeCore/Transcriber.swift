@@ -1,0 +1,236 @@
+import Foundation
+import WhisperKit
+
+/// Inputs that come from the user's config rather than from the tuning.
+public struct TranscriptionSettings: Sendable {
+    /// Fixed language code, or nil to detect.
+    public var language: String?
+    /// Languages the user speaks. When detection lands outside this set the
+    /// audio is decoded again in the most likely allowed language. Empty = any.
+    public var languages: [String]
+    public var tuning: TranscriptionTuning
+    /// Dictionary terms as Whisper prompt tokens (only used if `tuning.usePrompt`).
+    public var promptTokens: [Int]?
+    public var liveMode: LiveMode
+    public var sampleRate: Float
+
+    public init(
+        language: String? = nil,
+        languages: [String] = [],
+        tuning: TranscriptionTuning = .improved,
+        promptTokens: [Int]? = nil,
+        liveMode: LiveMode = .sentence,
+        sampleRate: Float = 16000
+    ) {
+        self.language = language
+        self.languages = languages
+        self.tuning = tuning
+        self.promptTokens = promptTokens
+        self.liveMode = liveMode
+        self.sampleRate = sampleRate
+    }
+}
+
+/// Per-segment decoder statistics, kept for the eval tool (never logged: has text).
+public struct SegmentStat: Codable, Sendable {
+    public var text: String
+    public var start: Float
+    public var end: Float
+    public var temperature: Float
+    public var avgLogprob: Float
+    public var compressionRatio: Float
+    public var dropReason: String?
+}
+
+/// Result of one batch transcription, with everything the eval tool measures.
+public struct TranscriptOutcome: Codable, Sendable {
+    /// Raw text before dictionary replacements. Empty when nothing should be typed.
+    public var text: String = ""
+    public var gatePassed = false
+    public var voicedSeconds: Float = 0
+    public var longestRunSeconds: Float = 0
+    /// Why decoded text was thrown away ("polite", "credit", "rate"), if it was.
+    public var dropReason: String?
+    public var language: String?
+    public var segments: [SegmentStat] = []
+    /// Wall time spent inside WhisperKit.
+    public var decodeSeconds: Double = 0
+    public var decodes = 0
+
+    public init() {}
+}
+
+/// Turns audio into text: gate, decode, filter. No UI, no clipboard, so the
+/// app and the eval tool run exactly the same code.
+public final class Transcriber: @unchecked Sendable {
+    private let whisperKit: () -> WhisperKit?
+
+    public init(whisperKit: @escaping () -> WhisperKit?) {
+        self.whisperKit = whisperKit
+    }
+
+    public var currentWhisperKit: WhisperKit? { whisperKit() }
+
+    public enum TranscriberError: Error, LocalizedError {
+        case modelNotReady
+        public var errorDescription: String? {
+            "Whisper model not loaded yet \u{2014} still initializing"
+        }
+    }
+
+    /// Base decoding options shared by batch and live transcription. When no
+    /// language is configured, language detection must be requested explicitly:
+    /// WhisperKit's prefill otherwise silently falls back to English.
+    public static func makeDecodingOptions(
+        language: String?,
+        tuning: TranscriptionTuning = .baseline,
+        promptTokens: [Int]? = nil
+    ) -> DecodingOptions {
+        var options = DecodingOptions(language: language, temperature: 0)
+        options.detectLanguage = (language == nil)
+        options.temperatureFallbackCount = tuning.temperatureFallbackCount
+        if tuning.usePrompt, let promptTokens, !promptTokens.isEmpty {
+            options.promptTokens = promptTokens
+        }
+        return options
+    }
+
+    // MARK: - Batch
+
+    public func transcribe(_ audio: [Float], settings: TranscriptionSettings) async throws -> TranscriptOutcome {
+        guard let wk = whisperKit() else { throw TranscriberError.modelNotReady }
+        let tuning = settings.tuning
+        var outcome = TranscriptOutcome()
+
+        switch tuning.gate {
+        case .peak:
+            outcome.gatePassed = AudioGate.shouldTranscribe(audio, sampleRate: settings.sampleRate)
+            guard outcome.gatePassed else { return outcome }
+            // Frozen 0.8 decode path.
+            let options = Self.makeDecodingOptions(language: settings.language, tuning: tuning)
+            let start = CFAbsoluteTimeGetCurrent()
+            let results = try await wk.transcribe(audioArray: audio, decodeOptions: options)
+            outcome.decodeSeconds = CFAbsoluteTimeGetCurrent() - start
+            outcome.decodes = 1
+            outcome.language = results.first?.language
+            outcome.segments = results.flatMap { $0.segments }.map(Self.stat)
+            outcome.text = results.map { $0.text }.joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return outcome
+
+        case .voiced:
+            let activity = VoiceActivity(audio, sampleRate: settings.sampleRate, params: tuning.voiced)
+            outcome.voicedSeconds = activity.voicedSeconds()
+            outcome.longestRunSeconds = activity.longestRunSeconds()
+            outcome.gatePassed = Float(audio.count) >= AudioGate.minimumDuration * settings.sampleRate
+                && activity.passes(tuning.voiced)
+            guard outcome.gatePassed else { return outcome }
+
+            let input = Self.trimmed(audio, activity: activity, settings: settings)
+            var decoded = try await decode(input, using: wk, settings: settings, language: settings.language)
+            if settings.language == nil, let lang = decoded.language,
+               !settings.languages.isEmpty, !settings.languages.contains(lang)
+            {
+                let best = await bestAllowedLanguage(input, using: wk, allowed: settings.languages)
+                let retry = try await decode(input, using: wk, settings: settings, language: best)
+                decoded = (retry.segments, best, decoded.seconds + retry.seconds)
+                outcome.decodes += 1
+            }
+            outcome.decodes += 1
+            outcome.decodeSeconds = decoded.seconds
+            outcome.language = decoded.language
+
+            let (stats, text) = Self.filterSegments(decoded.segments, tuning: tuning)
+            outcome.segments = stats
+            let kept = stats.filter { $0.dropReason == nil }
+            outcome.dropReason = Self.outputDropReason(
+                text: text,
+                voicedSeconds: outcome.voicedSeconds,
+                avgLogprob: Self.meanLogprob(kept),
+                tuning: tuning
+            )
+            outcome.text = outcome.dropReason == nil ? text : ""
+            return outcome
+        }
+    }
+
+    // MARK: - Shared helpers (also used by LiveSession)
+
+    /// Audio cut `tuning.trailingPadSeconds` after the last voiced frame.
+    static func trimmed(_ audio: [Float], activity: VoiceActivity, settings: TranscriptionSettings) -> [Float] {
+        guard let pad = settings.tuning.trailingPadSeconds, let end = activity.lastVoicedEnd else { return audio }
+        let cut = Int((end + pad) * settings.sampleRate)
+        return cut < audio.count ? Array(audio[..<cut]) : audio
+    }
+
+    /// One WhisperKit pass over `samples` with the improved options.
+    func decode(
+        _ samples: [Float],
+        using wk: WhisperKit,
+        settings: TranscriptionSettings,
+        language: String?,
+        clipStart: Float? = nil,
+        wordTimestamps: Bool = false
+    ) async throws -> (segments: [TranscriptionSegment], language: String?, seconds: Double) {
+        var options = Self.makeDecodingOptions(
+            language: language, tuning: settings.tuning, promptTokens: settings.promptTokens
+        )
+        options.skipSpecialTokens = true
+        options.wordTimestamps = wordTimestamps
+        if let clipStart { options.clipTimestamps = [clipStart] }
+        let start = CFAbsoluteTimeGetCurrent()
+        let results = try await wk.transcribe(audioArray: samples, decodeOptions: options)
+        let seconds = CFAbsoluteTimeGetCurrent() - start
+        return (results.flatMap { $0.segments }, language ?? results.first?.language, seconds)
+    }
+
+    /// The allowed language Whisper rates most likely for `samples`.
+    func bestAllowedLanguage(_ samples: [Float], using wk: WhisperKit, allowed: [String]) async -> String {
+        guard let first = allowed.first else { return "en" }
+        guard let detection = try? await wk.detectLangauge(audioArray: samples) else { return first }
+        return allowed.max { (detection.langProbs[$0] ?? -.infinity) < (detection.langProbs[$1] ?? -.infinity) } ?? first
+    }
+
+    static func stat(_ s: TranscriptionSegment) -> SegmentStat {
+        SegmentStat(
+            text: s.text, start: s.start, end: s.end, temperature: s.temperature,
+            avgLogprob: s.avgLogprob, compressionRatio: s.compressionRatio, dropReason: nil
+        )
+    }
+
+    /// Mark segments that needed a temperature fallback and still fail
+    /// WhisperKit's own quality thresholds. Returns stats and the kept text.
+    static func filterSegments(_ segments: [TranscriptionSegment], tuning: TranscriptionTuning) -> ([SegmentStat], String) {
+        var stats = segments.map(stat)
+        if tuning.segmentFilter {
+            for i in stats.indices where isFailedFallback(stats[i], tuning: tuning) {
+                stats[i].dropReason = "fallback"
+            }
+        }
+        let text = stats.filter { $0.dropReason == nil }.map(\.text).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stats, text)
+    }
+
+    static func isFailedFallback(_ s: SegmentStat, tuning: TranscriptionTuning) -> Bool {
+        s.temperature > 0 && (s.avgLogprob < tuning.failLogprob || s.compressionRatio > tuning.failCompressionRatio)
+    }
+
+    static func meanLogprob(_ stats: [SegmentStat]) -> Float {
+        guard !stats.isEmpty else { return 0 }
+        return stats.map(\.avgLogprob).reduce(0, +) / Float(stats.count)
+    }
+
+    /// Whole-output checks: blocklist and impossible speaking rate.
+    static func outputDropReason(text: String, voicedSeconds: Float, avgLogprob: Float, tuning: TranscriptionTuning) -> String? {
+        guard !text.isEmpty else { return nil }
+        if tuning.maxCharsPerVoicedSecond > 0,
+           Float(text.count) > tuning.maxCharsPerVoicedSecond * max(voicedSeconds, 0.5)
+        {
+            return "rate"
+        }
+        return HallucinationFilter.dropReason(
+            text: text, voicedSeconds: voicedSeconds, avgLogprob: avgLogprob, tuning: tuning
+        )
+    }
+}

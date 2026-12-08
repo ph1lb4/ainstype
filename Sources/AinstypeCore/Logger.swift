@@ -7,14 +7,14 @@ import os
 /// emitted to os_log with the `%{private}@` specifier so they are redacted in the
 /// unified log / Console / sysdiagnose, and the on-disk file is size-capped so logs
 /// can't grow without bound.
-enum Logger {
+public enum Logger {
     private static let osLog = OSLog(subsystem: "com.ainstype.app", category: "general")
 
     /// Rotate the log file once it exceeds this size, keeping a single `.1` backup.
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
 
     /// Verbose lines are dropped unless this is enabled (wired from Config at launch).
-    static var verboseEnabled = false
+    public static var verboseEnabled = false
 
     private static let logFile: URL? = {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -23,18 +23,18 @@ enum Logger {
         return dir.appendingPathComponent("app.log")
     }()
 
-    static func log(_ message: String) {
+    public static func log(_ message: String) {
         os_log("%{private}@", log: osLog, type: .info, message)
         appendToFile("[\(ISO8601DateFormatter().string(from: Date()))] \(message)")
     }
 
-    static func error(_ message: String) {
+    public static func error(_ message: String) {
         os_log("%{private}@", log: osLog, type: .error, message)
         appendToFile("[\(ISO8601DateFormatter().string(from: Date()))] ERROR: \(message)")
     }
 
     /// Verbose-only line; emitted only when `verboseEnabled` is true.
-    static func verbose(_ message: String) {
+    public static func verbose(_ message: String) {
         guard verboseEnabled else { return }
         log(message)
     }

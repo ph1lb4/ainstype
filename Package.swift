@@ -4,20 +4,36 @@ import PackageDescription
 let package = Package(
     name: "AinstypeApp",
     platforms: [.macOS(.v14)],
+    products: [
+        .executable(name: "AinstypeApp", targets: ["AinstypeApp"]),
+        .executable(name: "ainstype-eval", targets: ["AinstypeEval"]),
+    ],
     dependencies: [
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "1.0.0"),
         .package(url: "https://github.com/LebJe/TOMLKit.git", from: "0.6.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
     ],
     targets: [
+        // Transcription logic shared by the app and the eval tool.
+        .target(
+            name: "AinstypeCore",
+            dependencies: ["WhisperKit", "TOMLKit"],
+            path: "Sources/AinstypeCore"
+        ),
         .executableTarget(
             name: "AinstypeApp",
-            dependencies: ["WhisperKit", "TOMLKit", "Sparkle"],
+            dependencies: ["AinstypeCore", "WhisperKit", "TOMLKit", "Sparkle"],
             path: "Sources/AinstypeApp"
+        ),
+        // Offline transcription quality eval (see Eval/README.md).
+        .executableTarget(
+            name: "AinstypeEval",
+            dependencies: ["AinstypeCore", "WhisperKit"],
+            path: "Sources/AinstypeEval"
         ),
         .testTarget(
             name: "AinstypeAppTests",
-            dependencies: ["AinstypeApp"],
+            dependencies: ["AinstypeApp", "AinstypeCore"],
             path: "Tests/AinstypeAppTests"
         ),
     ]

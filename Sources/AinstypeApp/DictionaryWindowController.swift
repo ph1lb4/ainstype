@@ -1,3 +1,4 @@
+import AinstypeCore
 import AppKit
 
 /// Reads and applies the app settings surfaced in the Settings tab. Implemented

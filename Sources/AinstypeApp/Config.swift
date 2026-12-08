@@ -1,5 +1,6 @@
 import Foundation
 import TOMLKit
+import AinstypeCore
 
 struct RecordingConfig {
     var hotkey: String = "cmd_r"
@@ -13,15 +14,9 @@ struct RecordingConfig {
 
 struct TranscriptionConfig {
     var model: String = "openai_whisper-large-v3-v20240930_turbo_632MB"
-}
-
-/// Granularity at which live transcription commits text to the focused app.
-/// `sentence` waits for a whole segment/phrase (smoother, appears in natural
-/// chunks); `word` commits each word as it's confirmed (snappier first output,
-/// but types in rapid bursts).
-enum LiveMode: String {
-    case sentence
-    case word
+    /// Gate, trimming and hallucination filters. Off = the 0.8 behaviour, as
+    /// a kill switch in case quiet real speech ever gets suppressed.
+    var hallucinationFilter: Bool = false
 }
 
 struct Config {
@@ -40,6 +35,10 @@ struct Config {
     /// window in which a manual ⌘V pastes what was just dictated.
     var clipboardHoldSeconds: Int = 0
 
+    /// Languages the user speaks (e.g. ["de", "en"]). With no fixed
+    /// `language`, detection is limited to these. Empty = any language.
+    var languages: [String] = []
+
     /// `clipboardHoldSeconds` as a duration, clamped to non-negative.
     var clipboardHoldDuration: TimeInterval { TimeInterval(max(0, clipboardHoldSeconds)) }
 
@@ -50,8 +49,7 @@ struct Config {
     var recording: RecordingConfig = RecordingConfig()
     var transcription: TranscriptionConfig = TranscriptionConfig()
 
-    static let configDir: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/ainstype")
+    static let configDir: URL = AinstypePaths.configDir
 
     var dictionaryPath: URL { Config.configDir.appendingPathComponent("dictionary.toml") }
     var configPath: URL { Config.configDir.appendingPathComponent("config.toml") }
@@ -118,6 +116,9 @@ struct Config {
         if let live = table["live_transcription"]?.bool { self.liveTranscription = live }
         if let mode = table["live_mode"]?.string, let parsed = LiveMode(rawValue: mode) { self.liveMode = parsed }
         if let hold = table["clipboard_hold_seconds"]?.int { self.clipboardHoldSeconds = hold }
+        if let langs = table["languages"]?.array {
+            self.languages = (0..<langs.count).compactMap { langs[$0]?.string }.filter { !$0.isEmpty }
+        }
 
         if let rec = table["recording"]?.table {
             if let hotkey = rec["hotkey"]?.string { self.recording.hotkey = hotkey }
@@ -130,6 +131,7 @@ struct Config {
                 // Map Python MLX model names to WhisperKit CoreML names
                 self.transcription.model = Self.mapModelName(model)
             }
+            if let filter = trans["hallucination_filter"]?.bool { self.transcription.hallucinationFilter = filter }
         }
     }
 
@@ -184,5 +186,19 @@ struct Config {
         }
 
         try? table.convert().write(to: configURL, atomically: true, encoding: .utf8)
+    }
+}
+
+extension Config {
+    /// The transcription settings this config asks for.
+    func transcriptionSettings(dictionary: DictionaryManager) -> TranscriptionSettings {
+        TranscriptionSettings(
+            language: language,
+            languages: languages,
+            tuning: transcription.hallucinationFilter ? .improved : .baseline,
+            promptTokens: nil,
+            liveMode: liveMode,
+            sampleRate: Float(recording.sampleRate)
+        )
     }
 }

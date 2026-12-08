@@ -8,7 +8,7 @@ import TOMLKit
 /// while the settings window mutates the dictionary on the main thread, so all
 /// state is guarded by a lock. Derived data (compiled regexes, holdback
 /// prefixes) is rebuilt on mutation, not on every apply.
-class DictionaryManager {
+public class DictionaryManager {
     private let path: URL
     private let lock = NSLock()
 
@@ -37,8 +37,8 @@ class DictionaryManager {
         "close bracket": "]",
     ]
 
-    init(path: URL? = nil) {
-        self.path = path ?? Config.configDir.appendingPathComponent("dictionary.toml")
+    public init(path: URL? = nil) {
+        self.path = path ?? AinstypePaths.configDir.appendingPathComponent("dictionary.toml")
         lock.withLock {
             replacements = Self.defaultReplacements
             rebuildDerivedLocked()
@@ -46,18 +46,18 @@ class DictionaryManager {
         load()
     }
 
-    var allReplacements: [String: String] { lock.withLock { replacements } }
+    public var allReplacements: [String: String] { lock.withLock { replacements } }
 
-    func setReplacements(_ newReplacements: [String: String]) {
+    public func setReplacements(_ newReplacements: [String: String]) {
         lock.withLock {
             replacements = newReplacements
             rebuildDerivedLocked()
         }
     }
 
-    func reload() { load() }
+    public func reload() { load() }
 
-    func save() {
+    public func save() {
         let (savedTerms, savedReplacements) = lock.withLock { (terms, replacements) }
 
         let table = TOMLTable()
@@ -134,7 +134,7 @@ class DictionaryManager {
     /// ("… new" | "line …") would otherwise miss its replacement forever. The
     /// held text is prepended to the next chunk, where the completed phrase can
     /// match. `hold` keeps its leading space so spacing survives re-emission.
-    func holdbackSplit(_ text: String) -> (emit: String, hold: String) {
+    public func holdbackSplit(_ text: String) -> (emit: String, hold: String) {
         let (prefixes, maxWords) = lock.withLock { (holdbackPrefixes, maxHoldbackWords) }
         guard maxWords > 0 else { return (text, "") }
 
@@ -163,7 +163,7 @@ class DictionaryManager {
     /// (Swift `Dictionary` iteration order is not) and so a longer phrase isn't
     /// partially consumed by a shorter overlapping rule. Word-like terms match on
     /// word boundaries so e.g. "open paren" doesn't fire inside another word.
-    func applyReplacements(_ text: String) -> String {
+    public func applyReplacements(_ text: String) -> String {
         let rules = lock.withLock { compiledRules }
         var result = text
         for (spoken, written, regex) in rules {

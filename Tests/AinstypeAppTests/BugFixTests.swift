@@ -2,6 +2,7 @@ import XCTest
 import AVFoundation
 import WhisperKit
 @testable import AinstypeApp
+@testable import AinstypeCore
 
 // MARK: - Hotkey modifier handling
 
@@ -550,19 +551,19 @@ final class DecodingOptionsTests: XCTestCase {
     /// (reproduced with synthesized speech that decodes fine without it;
     /// verified broken in 0.17.0, 0.18.0 and 1.0.0).
     func testPromptTokensStayDisabled() {
-        XCTAssertNil(Pipeline.makeDecodingOptions(language: nil).promptTokens)
+        XCTAssertNil(Transcriber.makeDecodingOptions(language: nil).promptTokens)
     }
 
     /// With no configured language, detection must be requested explicitly —
     /// WhisperKit's prefill otherwise silently defaults to English.
     func testAutoDetectEnabledWhenNoLanguageConfigured() {
-        let options = Pipeline.makeDecodingOptions(language: nil)
+        let options = Transcriber.makeDecodingOptions(language: nil)
         XCTAssertNil(options.language)
         XCTAssertTrue(options.detectLanguage)
     }
 
     func testExplicitLanguageDisablesDetection() {
-        let options = Pipeline.makeDecodingOptions(language: "de")
+        let options = Transcriber.makeDecodingOptions(language: "de")
         XCTAssertEqual(options.language, "de")
         XCTAssertFalse(options.detectLanguage)
     }

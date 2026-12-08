@@ -3,34 +3,16 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 
-/// Energy gate deciding whether captured audio is worth sending to Whisper.
-/// Whisper hallucinates text ("Thank you.", "you", …) on silence and near-silence,
-/// so buffers with no plausible speech energy are dropped before transcription.
-enum AudioGate {
-    /// Buffers shorter than this can't contain a word — treat as accidental taps.
-    static let minimumDuration: Float = 0.3
-    /// Peak amplitude below this (~-42 dBFS) is considered silence. Chosen well
-    /// under quiet speech (peaks ≳ 0.02) but above a muted/idle mic noise floor.
-    static let silencePeak: Float = 0.0075
-
-    static func shouldTranscribe(_ samples: [Float], sampleRate: Float) -> Bool {
-        guard Float(samples.count) >= minimumDuration * sampleRate else { return false }
-        var peak: Float = 0
-        vDSP_maxmgv(samples, 1, &peak, vDSP_Length(samples.count))
-        return peak >= silencePeak
-    }
-}
-
 /// Converts microphone tap buffers to the 16kHz mono Float32 format Whisper
 /// expects. Wraps AVAudioConverter for testability.
-final class TapConverter {
+public final class TapConverter {
     private let converter: AVAudioConverter?
     private let targetFormat: AVAudioFormat
     private let ratio: Double
 
     /// Fails (nil) if the formats differ and no converter can be built — the
     /// caller should abort recording rather than capture wrong-rate audio.
-    init?(from inputFormat: AVAudioFormat, to targetFormat: AVAudioFormat) {
+    public init?(from inputFormat: AVAudioFormat, to targetFormat: AVAudioFormat) {
         self.targetFormat = targetFormat
         self.ratio = targetFormat.sampleRate / inputFormat.sampleRate
         if inputFormat.sampleRate != targetFormat.sampleRate || inputFormat.channelCount != targetFormat.channelCount {
@@ -42,7 +24,7 @@ final class TapConverter {
     }
 
     /// Convert one tap buffer; returns nil on conversion failure.
-    func convert(_ buffer: AVAudioPCMBuffer) -> [Float]? {
+    public func convert(_ buffer: AVAudioPCMBuffer) -> [Float]? {
         let outputBuffer: AVAudioPCMBuffer
         if let converter {
             let outputFrameCount = AVAudioFrameCount(Double(buffer.frameLength) * ratio)
@@ -80,11 +62,11 @@ final class TapConverter {
 }
 
 /// A microphone the user can capture from, surfaced in the Settings picker.
-struct InputDevice {
-    let id: AudioDeviceID
-    let uid: String
-    let name: String
-    let isBuiltIn: Bool
+public struct InputDevice {
+    public let id: AudioDeviceID
+    public let uid: String
+    public let name: String
+    public let isBuiltIn: Bool
 }
 
 /// Which microphone `AudioRecorder` should capture from.
@@ -94,7 +76,7 @@ struct InputDevice {
 /// and tinny. Capturing from the built-in mic instead leaves the headset in
 /// full-quality A2DP playback, so music is untouched while recording — which is
 /// why the Settings picker offers `.builtIn` as a fix for that case.
-enum InputDeviceSelection: Equatable {
+public enum InputDeviceSelection: Equatable {
     /// Whatever CoreAudio hands us (the system's default input device).
     case systemDefault
     /// The Mac's built-in microphone, resolved at record time.
@@ -103,7 +85,7 @@ enum InputDeviceSelection: Equatable {
     case uid(String)
 
     /// Round-trips through the string stored in `config.toml`.
-    init(configValue: String) {
+    public init(configValue: String) {
         switch configValue {
         case "", "default": self = .systemDefault
         case "builtin": self = .builtIn
@@ -111,7 +93,7 @@ enum InputDeviceSelection: Equatable {
         }
     }
 
-    var configValue: String {
+    public var configValue: String {
         switch self {
         case .systemDefault: return "default"
         case .builtIn: return "builtin"
@@ -121,9 +103,9 @@ enum InputDeviceSelection: Equatable {
 }
 
 /// CoreAudio device enumeration used by the recorder and the Settings picker.
-enum AudioDevices {
+public enum AudioDevices {
     /// All devices that expose input channels, in CoreAudio's device order.
-    static func inputDevices() -> [InputDevice] {
+    public static func inputDevices() -> [InputDevice] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -148,7 +130,7 @@ enum AudioDevices {
     /// Resolve a selection to a concrete device id. Returns nil for
     /// `.systemDefault`, or when a requested device is no longer connected —
     /// the caller should then leave the engine on the system default input.
-    static func resolve(_ selection: InputDeviceSelection) -> AudioDeviceID? {
+    public static func resolve(_ selection: InputDeviceSelection) -> AudioDeviceID? {
         switch selection {
         case .systemDefault: return nil
         case .builtIn: return inputDevices().first(where: { $0.isBuiltIn })?.id
@@ -206,7 +188,7 @@ enum AudioDevices {
     /// Human-readable summary of the current default output device: name,
     /// transport, sample rate (A2DP ≈ 44.1/48kHz; call profile drops far lower)
     /// and volume (0–1). Used to trace Bluetooth profile/volume changes in logs.
-    static func defaultOutputState() -> String {
+    public static func defaultOutputState() -> String {
         guard let id = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice) else { return "none" }
         let name = stringProperty(id, kAudioObjectPropertyName) ?? "?"
         let transport = fourCC(transportType(id))
@@ -215,15 +197,15 @@ enum AudioDevices {
         return "[\(name) \(transport) \(Int(rate))Hz vol=\(vol.map { String(format: "%.2f", $0) } ?? "n/a")]"
     }
 
-    static func defaultInputID() -> AudioDeviceID? {
+    public static func defaultInputID() -> AudioDeviceID? {
         defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
     }
 
-    static func name(of id: AudioDeviceID) -> String {
+    public static func name(of id: AudioDeviceID) -> String {
         "\(stringProperty(id, kAudioObjectPropertyName) ?? "?") (\(fourCC(transportType(id))))"
     }
 
-    static func defaultInputName() -> String {
+    public static func defaultInputName() -> String {
         guard let id = defaultDevice(kAudioHardwarePropertyDefaultInputDevice) else { return "none" }
         return "\(stringProperty(id, kAudioObjectPropertyName) ?? "?") (\(fourCC(transportType(id))))"
     }
@@ -265,22 +247,22 @@ enum AudioDevices {
 /// the default output. With Bluetooth headphones that puts the headset into the
 /// call profile even when the built-in mic is selected. This unit opens only the
 /// selected input device and never touches the output device.
-class AudioRecorder {
-    let sampleRate: Double
+public class AudioRecorder {
+    public let sampleRate: Double
     /// Which microphone to capture from. Read on each `start()`, so changing it
     /// from Settings takes effect on the next recording.
-    var inputDevice: InputDeviceSelection = .systemDefault
+    public var inputDevice: InputDeviceSelection = .systemDefault
     private var capture: InputCapture?
     private var frames: [[Float]] = []
     private let lock = NSLock()
     private var isRecording = false
 
-    init(sampleRate: Int = 16000) {
+    public init(sampleRate: Int = 16000) {
         self.sampleRate = Double(sampleRate)
     }
 
     /// Load the HAL audio component so the first `start()` is fast. Opens no device.
-    func prewarm() {
+    public func prewarm() {
         Logger.log("prewarm: output \(AudioDevices.defaultOutputState()), default-input \(AudioDevices.defaultInputName())")
         _ = AudioDevices.inputDevices()
         if let unit = InputCapture.makeUnit() {
@@ -290,13 +272,13 @@ class AudioRecorder {
     }
 
     /// Request microphone permission. Calls completion on main thread.
-    static func requestPermission(completion: @escaping (Bool) -> Void) {
+    public static func requestPermission(completion: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             DispatchQueue.main.async { completion(granted) }
         }
     }
 
-    func start() throws {
+    public func start() throws {
         lock.lock()
         if isRecording { lock.unlock(); return }
         frames = []
@@ -340,7 +322,7 @@ class AudioRecorder {
     /// Snapshot of all audio captured so far, without stopping recording or
     /// clearing the buffer. Used by live mode to transcribe the growing buffer
     /// periodically; sample timestamps stay absolute from the start of recording.
-    func currentSamples() -> [Float] {
+    public func currentSamples() -> [Float] {
         lock.lock()
         let snapshot = frames
         lock.unlock()
@@ -348,7 +330,7 @@ class AudioRecorder {
     }
 
     /// Stop recording, release the device and return concatenated audio samples.
-    func stop() -> [Float] {
+    public func stop() -> [Float] {
         lock.lock()
         if !isRecording { lock.unlock(); return [] }
         isRecording = false
@@ -368,7 +350,7 @@ class AudioRecorder {
         return result
     }
 
-    enum RecorderError: Error {
+    public enum RecorderError: Error {
         case formatError
         case noInputDevice
         case coreAudio(String, OSStatus)
