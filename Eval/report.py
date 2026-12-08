@@ -18,8 +18,13 @@ import sys
 import unicodedata
 from collections import defaultdict
 
-SPEECH = {"de", "en", "mixed", "terms", "short", "user_de", "user_en", "user_mixed", "user_short"}
-NONSPEECH = {"nonspeech", "user_nonspeech"}
+CORE_SPEECH = {"de", "en", "mixed", "terms", "short", "user_de", "user_en", "user_mixed", "user_short"}
+# Real speech: VoxPopuli (exact transcripts) and your voice memos (pseudo-references).
+SPEECH = CORE_SPEECH | {"vox_de", "vox_en", "vm_speech"}
+NONSPEECH = {"nonspeech", "user_nonspeech", "vm_nonspeech"}
+WER_GROUPS = [("de", {"de", "user_de"}), ("en", {"en", "user_en"}), ("mixed", {"mixed", "user_mixed"}),
+              ("terms", {"terms"}), ("all_speech", CORE_SPEECH - {"short", "user_short"}),
+              ("vox_de", {"vox_de"}), ("vox_en", {"vox_en"}), ("vm_speech", {"vm_speech"})]
 
 
 def fnv_split(cid):
@@ -143,8 +148,7 @@ def summarize(rows):
     if short:
         s["short"] = dict(n=len(short), nonempty=sum(not r["empty"] for r in short) / len(short),
                           exact=sum(r["exact"] for r in short) / len(short))
-    for name, cats in [("de", {"de", "user_de"}), ("en", {"en", "user_en"}), ("mixed", {"mixed", "user_mixed"}),
-                       ("terms", {"terms"}), ("all_speech", SPEECH - {"short", "user_short"})]:
+    for name, cats in WER_GROUPS:
         items = [r for r in rows if r["category"] in cats]
         if items:
             s[f"wer_{name}"] = dict(n=len(items), wer=corpus_rate(items, "word_err", "words"),
@@ -184,8 +188,7 @@ def compare(base, other):
     out["halluc"] = bootstrap_diff(non, lambda xs: sum(not x["empty"] for x in xs) / len(xs))
     sp = [p for p in pairs if p[0]["category"] in SPEECH]
     out["false_reject"] = bootstrap_diff(sp, lambda xs: sum(x["empty"] for x in xs) / len(xs))
-    for name, cats in [("de", {"de", "user_de"}), ("en", {"en", "user_en"}), ("mixed", {"mixed", "user_mixed"}),
-                       ("terms", {"terms"}), ("all_speech", SPEECH - {"short", "user_short"})]:
+    for name, cats in WER_GROUPS:
         ps = [p for p in pairs if p[0]["category"] in cats]
         if ps:
             out[f"wer_{name}"] = bootstrap_diff(ps, lambda xs: corpus_rate(xs, "word_err", "words"))
@@ -253,13 +256,14 @@ def main():
                     vals.append(fn(sums[v]))
                 except KeyError:
                     vals.append("n/a")
-            print(f"| {label} | " + " | ".join(vals) + " |")
+            if any(v != "n/a" for v in vals):
+                print(f"| {label} | " + " | ".join(vals) + " |")
 
         row("hallucination on non-speech", lambda s: f"{f(s['halluc']['rate'])} ({s['halluc']['k']}/{s['halluc']['n']}, CI {f(s['halluc']['lo'])}-{f(s['halluc']['hi'])})")
         row("hallucinated chars / min", lambda s: f(s["halluc"]["chars_per_min"], False))
         row("false rejection on speech", lambda s: f"{f(s['false_reject']['rate'])} ({s['false_reject']['k']}/{s['false_reject']['n']})")
         row("short utterances kept / exact", lambda s: f"{f(s['short']['nonempty'], d=0)} / {f(s['short']['exact'], d=0)} (n={s['short']['n']})")
-        for name in ["de", "en", "mixed", "terms", "all_speech"]:
+        for name, _ in WER_GROUPS:
             row(f"WER {name}", lambda s, n=name: f"{f(s['wer_' + n]['wer'])} (n={s['wer_' + n]['n']})")
             row(f"CER {name}", lambda s, n=name: f(s["wer_" + n]["cer"]))
         row("insertions / ref word", lambda s: f(s["wer_all_speech"]["ins"]))
@@ -281,7 +285,7 @@ def main():
                 print(f"\n{v} minus {a.base} ({mode}), paired, 95% bootstrap CI (* = CI excludes 0):\n")
                 print(f"- hallucination rate: {ci(c['halluc'])} pts")
                 print(f"- false rejection: {ci(c['false_reject'])} pts")
-                for name in ["de", "en", "mixed", "terms", "all_speech"]:
+                for name, _ in WER_GROUPS:
                     if f"wer_{name}" in c:
                         print(f"- WER {name}: {ci(c['wer_' + name])} pts, CER {ci(c['cer_' + name])} pts")
                 print(f"- latency p50: {ci(c['latency_p50'], False)}, p95: {ci(c['latency_p95'], False)}")

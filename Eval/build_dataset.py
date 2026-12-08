@@ -3,6 +3,10 @@
 
 Sources (downloaded once into Eval/data/downloads/, see Eval/README.md):
   * FLEURS de_de + en_us dev split (CC BY 4.0), 100 sentences per language
+  * VoxPopuli de + en test split (CC0, European Parliament speeches), about
+    130 utterances per language with an exact transcript. Fetched once with
+    --fetch-voxpopuli, which reads only the first rows of the remote parquet
+    files (about 200 MB per language) and needs pyarrow (see Eval/README.md)
   * ESC-50 (CC BY-NC 3.0, eval only, never committed): office/body noises
   * macOS `say` voices: German, English, mixed German/English, dictionary
     terms and short utterances
@@ -302,7 +306,88 @@ def tts_all():
             rng.uniform(0.5, 2.0), rng.uniform(3.0, 10.0), "tts_tail")
 
 
+# ---------------------------------------------------------------- VoxPopuli
+VOX_URL = "https://huggingface.co/datasets/facebook/voxpopuli/resolve/main/{lang}/test-00000-of-00001.parquet"
+VOX_SCAN = 320  # rows read per language; the test files are shuffled across sessions
+
+
+def fetch_voxpopuli():
+    """Stream the first VOX_SCAN rows of each test parquet (no full download)."""
+    import fsspec
+    import pyarrow.parquet as pq
+    for lang in ("de", "en"):
+        out = DL / f"voxpopuli/{lang}"
+        out.mkdir(parents=True, exist_ok=True)
+        rows = []
+        with fsspec.open(VOX_URL.format(lang=lang), "rb", block_size=1 << 20) as fh:
+            pf = pq.ParquetFile(fh, pre_buffer=False, buffer_size=1 << 20)
+            cols = ["audio_id", "audio", "raw_text", "normalized_text", "speaker_id", "is_gold_transcript"]
+            for batch in pf.iter_batches(batch_size=40, row_groups=[0], columns=cols):
+                for r in batch.to_pylist():
+                    (out / f"{r['audio_id']}.wav").write_bytes(r["audio"]["bytes"])
+                    rows.append([r["audio_id"], r["speaker_id"] or "", str(r["is_gold_transcript"]),
+                                 r["raw_text"], r["normalized_text"]])
+                if len(rows) >= VOX_SCAN:
+                    break
+        with open(out / "meta.tsv", "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, delimiter="\t", quoting=csv.QUOTE_MINIMAL)
+            w.writerow(["audio_id", "speaker_id", "is_gold", "raw_text", "normalized_text"])
+            w.writerows(rows)
+        print(f"voxpopuli {lang}: {len(rows)} rows")
+
+
+def _plain(text):
+    return " ".join("".join(c if c.isalnum() or c.isspace() else " " for c in text.lower()).split())
+
+
+def wav_seconds(path):
+    """Duration of a RIFF WAV (any sample format, incl. float)."""
+    import struct
+    data = Path(path).read_bytes()
+    pos, rate, block, frames = 12, 0, 0, 0
+    while pos + 8 <= len(data):
+        cid, size = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        if cid == b"fmt ":
+            rate, block = struct.unpack("<I", data[pos + 12:pos + 16])[0], struct.unpack("<H", data[pos + 20:pos + 22])[0]
+        elif cid == b"data":
+            frames = min(size, len(data) - pos - 8) // block
+        pos += 8 + size + (size & 1)
+    return frames / rate if rate else 0.0
+
+
+def voxpopuli(count=130):
+    """Only utterances whose raw transcript matches the normalized one word
+    for word: VoxPopuli's raw_text sometimes misses words at the segment edges,
+    and normalized_text spells out numbers. What is left has an exact,
+    properly cased reference."""
+    for lang in ("de", "en"):
+        meta = DL / f"voxpopuli/{lang}/meta.tsv"
+        with open(meta, encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        picked, speakers = [], {}
+        for r in rows:
+            src = DL / f"voxpopuli/{lang}/{r['audio_id']}.wav"
+            if r["is_gold"] != "True" or not r["raw_text"].strip() or _plain(r["raw_text"]) != _plain(r["normalized_text"]):
+                continue
+            if not 1.5 <= wav_seconds(src) <= 20:
+                continue
+            # At most 3 utterances per speaker, so a few MEPs do not dominate.
+            if speakers.get(r["speaker_id"], 0) >= 3 and r["speaker_id"]:
+                continue
+            speakers[r["speaker_id"]] = speakers.get(r["speaker_id"], 0) + 1
+            picked.append((r, src))
+            if len(picked) >= count:
+                break
+        for r, src in picked:
+            dst = DATA / f"voxpopuli/{lang}/{r['audio_id']}.wav"
+            job(normalized, src, dst)
+            add(f"vox-{lang}-{r['audio_id']}", dst, f"vox_{lang}", lang, r["raw_text"].strip(), "voxpopuli")
+
+
 def main():
+    if "--fetch-voxpopuli" in sys.argv:
+        fetch_voxpopuli()
+        return
     for p in [DL / "fleurs/data/de_de/audio/dev.tar.gz", DL / "fleurs/data/en_us/audio/dev.tar.gz",
               DL / "esc50/esc50.zip"]:
         if not p.exists():
@@ -312,6 +397,10 @@ def main():
     esc50()
     synthetic()
     tts_all()
+    if (DL / "voxpopuli/de/meta.tsv").exists() and (DL / "voxpopuli/en/meta.tsv").exists():
+        voxpopuli()
+    else:
+        print("Skipping VoxPopuli (run with --fetch-voxpopuli first)")
     with ThreadPoolExecutor(max_workers=os.cpu_count()) as ex:
         for batch in (jobs, later):
             futures = [ex.submit(fn, *a, **k) for fn, a, k in batch]
