@@ -12,6 +12,7 @@ protocol SettingsDelegate: AnyObject {
     func settingsDidChangeLiveMode(_ mode: LiveMode)
     func settingsDidChangeInputDevice(_ value: String)
     func settingsDidChangeClipboardHold(_ seconds: Int)
+    func settingsDidToggleHallucinationFilter(_ enabled: Bool)
 }
 
 /// Manages the app window: a Settings tab, the dictionary replacements, and the
@@ -35,6 +36,7 @@ class DictionaryWindowController: NSObject, NSWindowDelegate, NSTableViewDataSou
     private var languageField: NSTextField!
     private var liveCheckbox: NSButton!
     private var liveModePopup: NSPopUpButton!
+    private var filterCheckbox: NSButton!
     private var inputDevicePopup: NSPopUpButton!
     private var clipboardHoldPopup: NSPopUpButton!
     /// Hold duration in seconds for each `clipboardHoldPopup` item, by index.
@@ -165,6 +167,9 @@ class DictionaryWindowController: NSObject, NSWindowDelegate, NSTableViewDataSou
 
         liveCheckbox = NSButton(checkboxWithTitle: "Insert text live while recording", target: self, action: #selector(liveToggled))
 
+        filterCheckbox = NSButton(checkboxWithTitle: "Filter phantom text when you're silent", target: self, action: #selector(filterToggled))
+        filterCheckbox.toolTip = "Drops text like \"Thank you.\" that Whisper sometimes invents when nobody speaks."
+
         liveModePopup = NSPopUpButton()
         liveModePopup.addItems(withTitles: ["Sentence", "Word"])
         liveModePopup.target = self
@@ -189,6 +194,7 @@ class DictionaryWindowController: NSObject, NSWindowDelegate, NSTableViewDataSou
             settingsRow("Language:", languageField),
             settingsRow("", liveCheckbox),
             settingsRow("Live mode:", liveModePopup),
+            settingsRow("", filterCheckbox),
             settingsRow("Keep on clipboard:", clipboardHoldPopup),
             hint,
         ])
@@ -233,6 +239,7 @@ class DictionaryWindowController: NSObject, NSWindowDelegate, NSTableViewDataSou
         liveCheckbox.state = config.liveTranscription ? .on : .off
         liveModePopup.selectItem(at: config.liveMode == .word ? 1 : 0)
         liveModePopup.isEnabled = config.liveTranscription
+        filterCheckbox.state = config.transcription.hallucinationFilter ? .on : .off
         populateInputDevices(selected: config.recording.inputDevice)
         populateClipboardHold(selected: config.clipboardHoldSeconds)
     }
@@ -293,6 +300,10 @@ class DictionaryWindowController: NSObject, NSWindowDelegate, NSTableViewDataSou
         let on = liveCheckbox.state == .on
         liveModePopup.isEnabled = on
         settingsDelegate?.settingsDidToggleLiveTranscription(on)
+    }
+
+    @objc private func filterToggled() {
+        settingsDelegate?.settingsDidToggleHallucinationFilter(filterCheckbox.state == .on)
     }
 
     @objc private func liveModeChanged() {

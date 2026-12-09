@@ -688,6 +688,12 @@ extension StatusMenuController: SettingsDelegate {
         pipeline.log("Live transcription \(enabled ? "enabled" : "disabled")")
     }
 
+    func settingsDidToggleHallucinationFilter(_ enabled: Bool) {
+        config.transcription.hallucinationFilter = enabled
+        config.saveUserConfig(key: "transcription.hallucination_filter", value: enabled)
+        pipeline.log("Hallucination filter \(enabled ? "enabled" : "disabled")")
+    }
+
     func settingsDidChangeLiveMode(_ mode: LiveMode) {
         guard mode != config.liveMode else { return }
         config.liveMode = mode
