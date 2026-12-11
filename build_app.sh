@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VERSION="0.9.0"
+VERSION="0.10.0"
 APP_NAME="ainstype"
 BUNDLE_NAME="${APP_NAME}.app"
 SPARKLE_BIN=".build/artifacts/sparkle/Sparkle/bin"

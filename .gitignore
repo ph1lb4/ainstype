@@ -24,3 +24,13 @@ Eval/results/raw/
 
 # Python bytecode
 __pycache__/
+
+# Audio anywhere in the repo (eval clips are licensed or private, never commit)
+*.wav
+*.m4a
+*.mp3
+*.flac
+*.ogg
+*.caf
+*.aiff
+*.parquet

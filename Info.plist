@@ -2,37 +2,37 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key>
-    <string>com.ainstype.app</string>
-    <key>CFBundleName</key>
-    <string>ainstype</string>
-    <key>CFBundleDisplayName</key>
-    <string>ainstype</string>
-    <key>CFBundleExecutable</key>
-    <string>AinstypeApp</string>
-    <key>CFBundleVersion</key>
-    <string>12</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.9.0</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>ainstype needs microphone access to record speech for transcription.</string>
-    <key>SUFeedURL</key>
-    <string>https://github.com/ph1lb4/ainstype/releases/latest/download/appcast.xml</string>
-    <key>SUPublicEDKey</key>
-    <string>b6GD7Ig+l5VGltsg5IB/C6523rtJh7Z8lEZsSDWhv0k=</string>
-    <key>SUEnableAutomaticChecks</key>
-    <true/>
-    <key>LSArchitecturePriority</key>
-    <array>
-        <string>arm64</string>
-    </array>
+	<key>CFBundleDisplayName</key>
+	<string>ainstype</string>
+	<key>CFBundleExecutable</key>
+	<string>AinstypeApp</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.ainstype.app</string>
+	<key>CFBundleName</key>
+	<string>ainstype</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.10.0</string>
+	<key>CFBundleVersion</key>
+	<string>13</string>
+	<key>LSArchitecturePriority</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ainstype needs microphone access to record speech for transcription.</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/ph1lb4/ainstype/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>b6GD7Ig+l5VGltsg5IB/C6523rtJh7Z8lEZsSDWhv0k=</string>
 </dict>
 </plist>
