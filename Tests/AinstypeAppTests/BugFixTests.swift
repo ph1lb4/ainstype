@@ -454,6 +454,14 @@ final class FocusSnapshotTests: XCTestCase {
         XCTAssertEqual(FocusSnapshot.compare(before: snapshot(nil), after: snapshot(nil)), .failed)
     }
 
+    /// Electron apps (Claude desktop, Slack) hide their focused text field from
+    /// accessibility but have a focused window, and the paste lands. No bubble.
+    func testNoFocusedElementInFocusedWindowIsUnknown() {
+        var before = snapshot(nil)
+        before.appHasFocusedWindow = true
+        XCTAssertEqual(FocusSnapshot.compare(before: before, after: snapshot(nil)), .unknown)
+    }
+
     func testUnchangedNonTextTargetIsFailure() {
         let el = element()
         let before = snapshot(el, textCapable: false)

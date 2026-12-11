@@ -79,10 +79,18 @@ struct FocusSnapshot {
     let textCapable: Bool
     let characterCount: Int?
     let caretLocation: Int?
+    /// Set when no focused element was found but the frontmost app has a
+    /// focused window. Electron and Chromium apps (Claude, Slack, VS Code…)
+    /// keep their accessibility tree switched off, so their text fields never
+    /// show up as focused even though ⌘V lands fine.
+    var appHasFocusedWindow = false
 
     static func capture() -> FocusSnapshot {
         guard let element = focusedElement() else {
-            return FocusSnapshot(element: nil, role: nil, textCapable: false, characterCount: nil, caretLocation: nil)
+            return FocusSnapshot(
+                element: nil, role: nil, textCapable: false, characterCount: nil, caretLocation: nil,
+                appHasFocusedWindow: frontmostAppHasFocusedWindow()
+            )
         }
         return FocusSnapshot(
             element: element,
@@ -114,7 +122,11 @@ struct FocusSnapshot {
     /// `.unknown`, because plenty of editors (canvas- and web-based ones above
     /// all) never update these attributes.
     static func compare(before: FocusSnapshot, after: FocusSnapshot) -> PasteOutcome {
-        if before.element == nil && after.element == nil { return .failed }
+        if before.element == nil && after.element == nil {
+            // An app with a focused window that hides its elements can't be
+            // judged. Only a truly empty focus (no window at all) is a failure.
+            return before.appHasFocusedWindow ? .unknown : .failed
+        }
         guard let before_ = before.element, let after_ = after.element else { return .unknown }
         // Focus moved while pasting — can't attribute the change either way.
         guard CFEqual(before_, after_) else { return .unknown }
@@ -139,6 +151,16 @@ struct FocusSnapshot {
         if let element = focusedElement(of: AXUIElementCreateSystemWide()) { return element }
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         return focusedElement(of: AXUIElementCreateApplication(app.processIdentifier))
+    }
+
+    static func frontmostAppHasFocusedWindow() -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(
+            AXUIElementCreateApplication(app.processIdentifier),
+            kAXFocusedWindowAttribute as CFString,
+            &value
+        ) == .success && value != nil
     }
 
     /// Web content (browsers, Electron apps) can accept a selected-text write
